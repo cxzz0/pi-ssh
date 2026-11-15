@@ -124,7 +124,7 @@ export function createTunnelManager(ctx: SshContext): TunnelManager {
 		}
 		// `ssh -O forward/cancel -L <spec> host` asks the running ControlMaster to open
 		// or close a forward without spawning a new session.
-		return runSsh([...t.sshOptions, ...baseSshOptions(t.socket), "-O", action, "-L", spec, "--", t.remote], { timeout: 10 });
+		return runSsh([...t.sshOptions, ...baseSshOptions(t.socket), "-O", action, "-L", spec, "--", t.remote], { timeout: 10, authId: t.socket });
 	}
 
 	function validatePort(value: number, name: string, allowZero = false): number {

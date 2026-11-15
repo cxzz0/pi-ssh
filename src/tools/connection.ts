@@ -15,7 +15,7 @@ export function setupConnectionTools(ssh: SshContext): void {
 	pi.registerTool({
 		name: "ssh_connect",
 		label: "ssh_connect",
-		description: "Connect, reconnect, or switch the active SSH remote for ssh_* tools. Same target syntax as /ssh; supports heartbeat tuning for slow links and fresh hard reconnects.",
+		description: "Connect, reconnect, or switch the active SSH remote for ssh_* tools. Same target syntax as /ssh; supports heartbeat tuning and fresh reconnects. Encrypted keys unlock through a local masked TUI prompt; never pass a key passphrase in arguments or chat.",
 		promptSnippet: "Connect or switch the active SSH remote used by ssh_* tools",
 		promptGuidelines: ["Use ssh_connect for remote work; connection-dependent tools become available after connecting. Use fresh:true to refresh remote login state."],
 		parameters: Type.Object({
@@ -29,7 +29,9 @@ export function setupConnectionTools(ssh: SshContext): void {
 			return sshTitle("connect", theme.fg("accent", str(args?.target)), theme, context);
 		},
 		async execute(_id, params: { target: string; fresh?: boolean; heartbeatEnabled?: boolean; heartbeatIntervalSeconds?: number; heartbeatTimeoutSeconds?: number }, _signal, _onUpdate, ctx) {
+			refreshStatus(ctx);
 			const next = await switchTarget(params.target, {
+				signal: _signal,
 				fresh: params.fresh,
 				heartbeatEnabled: params.heartbeatEnabled,
 				heartbeatIntervalSeconds: params.heartbeatIntervalSeconds,

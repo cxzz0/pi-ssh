@@ -8,6 +8,7 @@ import type { SshTarget } from "./types";
 import { shQuote } from "./utils";
 import { baseSshOptions } from "./ssh/transport";
 import { resolveSshExecutable } from "./ssh/client";
+import { prepareSshAuth, sshAuthArgs } from "./ssh/auth";
 
 export async function runLocalProcess(
 	localCwd: string,
@@ -15,13 +16,14 @@ export async function runLocalProcess(
 	args: string[],
 	signal?: AbortSignal,
 	onData?: (chunk: Buffer) => void,
+	env?: NodeJS.ProcessEnv,
 ): Promise<{ code: number | null; stdout: Buffer; stderr: Buffer }> {
 	return new Promise((resolve, reject) => {
 		if (signal?.aborted) {
 			reject(new Error("aborted"));
 			return;
 		}
-		const child = spawn(command, args, { cwd: localCwd, stdio: ["ignore", "pipe", "pipe"] });
+		const child = spawn(command, args, { cwd: localCwd, stdio: ["ignore", "pipe", "pipe"], env: env ? { ...process.env, ...env } : undefined });
 		const stdout: Buffer[] = [];
 		const stderr: Buffer[] = [];
 		child.stdout.on("data", (d) => {
@@ -46,7 +48,7 @@ export async function runLocalProcess(
 }
 
 export function rsyncSshCommand(t: SshTarget): string {
-	return [resolveSshExecutable(), ...t.sshOptions, ...baseSshOptions(t.socket)].map(shQuote).join(" ");
+	return [resolveSshExecutable(), ...sshAuthArgs(t.socket), ...t.sshOptions, ...baseSshOptions(t.socket)].map(shQuote).join(" ");
 }
 
 // rsync >= 3.1 supports --info=progress2 (single clean progress line); the
@@ -122,7 +124,13 @@ export async function runRsyncTransfer(
 	if (opts.dryRun) args.push("--dry-run");
 	args.push(source, dest);
 	const started = Date.now();
-	const r = await runLocalProcess(localCwd, "rsync", args, signal, onData);
-	if (r.code !== 0) throw new Error(`rsync failed (${r.code ?? "unknown"}): ${r.stderr.toString().trim() || r.stdout.toString().trim()}`);
-	return { stdout: r.stdout.toString().trim(), stderr: r.stderr.toString().trim(), elapsedMs: Date.now() - started };
+	const auth = prepareSshAuth(t.socket);
+	try {
+		const r = await runLocalProcess(localCwd, "rsync", args, signal, onData, auth.env);
+		auth.finish(r.code === 0);
+		if (r.code !== 0) throw new Error(`rsync failed (${r.code ?? "unknown"}): ${r.stderr.toString().trim() || r.stdout.toString().trim()}`);
+		return { stdout: r.stdout.toString().trim(), stderr: r.stderr.toString().trim(), elapsedMs: Date.now() - started };
+	} finally {
+		auth.finish(true);
+	}
 }

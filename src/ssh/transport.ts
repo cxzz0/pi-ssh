@@ -2,11 +2,10 @@
 // SSH transport: spawning ssh, ControlMaster options, remote command execution
 // ---------------------------------------------------------------------------
 
-import { spawn } from "node:child_process";
 import { unlink } from "node:fs/promises";
 import type { RunOptions, RunResult, ShellKind, SshTarget } from "../types";
 import { shQuote } from "../utils";
-import { resolveSshExecutable } from "./client";
+import { assertSshAuthActive, spawnSsh, sshAuthSignal } from "./auth";
 import {
 	abortableSleep,
 	backoffDelay,
@@ -16,12 +15,15 @@ import {
 } from "./reconnect";
 
 export function runSsh(args: string[], opts?: RunOptions): Promise<RunResult> {
+	opts = { ...opts, signal: opts?.signal ?? sshAuthSignal(opts?.authId) };
 	return new Promise((resolve, reject) => {
+		try { assertSshAuthActive(opts?.authId); }
+		catch (error) { reject(error); return; }
 		if (opts?.signal?.aborted) {
 			reject(new Error("aborted"));
 			return;
 		}
-		const child = spawn(resolveSshExecutable(), args, { stdio: [opts?.stdin === undefined ? "ignore" : "pipe", "pipe", "pipe"], windowsHide: true });
+		const child = spawnSsh(args, { stdio: [opts?.stdin === undefined ? "ignore" : "pipe", "pipe", "pipe"] }, opts?.authId, (waiting) => pauseForPrompt(waiting));
 		const out: Buffer[] = [];
 		const err: Buffer[] = [];
 		let settled = false;
@@ -41,12 +43,22 @@ export function runSsh(args: string[], opts?: RunOptions): Promise<RunResult> {
 				killTimer.unref?.();
 			}
 		};
-		if (opts?.timeout) {
-			timer = setTimeout(() => {
-				timedOut = true;
-				terminate();
-			}, opts.timeout * 1000);
-		}
+		let remainingMs = (opts?.timeout ?? 0) * 1000;
+		let timerStartedAt = 0;
+		const startTimer = () => {
+			if (remainingMs <= 0 || settled) return;
+			timerStartedAt = Date.now();
+			timer = setTimeout(() => { timedOut = true; terminate(); }, remainingMs);
+		};
+		// Pause the operation timeout only while the local user is entering a
+		// passphrase. A slow or stuck network/authentication still times out.
+		const pauseForPrompt = (waiting: boolean) => {
+			if (settled) return;
+			if (waiting) {
+				if (timer) { clearTimeout(timer); timer = undefined; remainingMs = Math.max(1, remainingMs - (Date.now() - timerStartedAt)); }
+			} else startTimer();
+		};
+		startTimer();
 		const onAbort = () => terminate();
 		opts?.signal?.addEventListener("abort", onAbort, { once: true });
 		child.on("error", (e) => {
@@ -61,6 +73,8 @@ export function runSsh(args: string[], opts?: RunOptions): Promise<RunResult> {
 			settled = true;
 			clearTimers();
 			opts?.signal?.removeEventListener("abort", onAbort);
+			try { assertSshAuthActive(opts?.authId); }
+			catch (error) { reject(error); return; }
 			resolve({ code, signal: closeSignal, stdout: Buffer.concat(out), stderr: Buffer.concat(err), timedOut });
 		});
 		if (opts?.stdin !== undefined) {
@@ -76,7 +90,8 @@ export function runSsh(args: string[], opts?: RunOptions): Promise<RunResult> {
 	});
 }
 
-/** Common ssh args for every invocation: BatchMode + ControlMaster multiplexing. */
+/** Defaults are non-interactive; a registered local key-unlock context overrides
+ * BatchMode at spawn time without enabling server password authentication. */
 export function supportsMultiplexing(platform: NodeJS.Platform = process.platform): boolean {
 	return platform !== "win32";
 }
@@ -118,10 +133,8 @@ export function formatSshFailure(r: RunResult, platform: NodeJS.Platform = proce
 	const detail = r.stderr.toString().trim() || r.stdout.toString().trim();
 	let message = `${sshFailureMessage(r)}${detail ? `: ${detail}` : ""}`;
 	if (r.code === 255 && !r.timedOut && !r.signal && /Permission denied\s*\([^)]*publickey[^)]*\)/i.test(detail)) {
-		message += "\nSSH uses BatchMode=yes: password and private-key passphrase prompts are disabled. If your key is encrypted, unlock it with ssh-add in the agent used by this SSH client.";
-		if (platform === "win32") {
-			message += " For Windows OpenSSH, start the Windows ssh-agent service and load the key with Windows OpenSSH ssh-add.exe. Git/WSL agents are separate; see README.md (Windows clients).";
-		}
+		message += "\nKey authentication failed. In interactive Pi, reconnect with /ssh to unlock an encrypted private key in the local masked prompt. In headless/RPC mode, preload the key in the selected client's ssh-agent. Never put a passphrase in chat or tool arguments.";
+		if (platform === "win32") message += " Windows OpenSSH, Git SSH and WSL can use separate agents.";
 	}
 	return message;
 }
@@ -153,6 +166,7 @@ export function isTransportSuccessAfterRetry(r: RunResult): boolean {
 }
 
 export async function runRemoteCommand(t: SshTarget, command: string, opts?: RunOptions): Promise<RunResult> {
+	opts = { ...opts, authId: t.socket };
 	const shell = remoteShell(t, command, opts?.login !== false);
 	const reconnect = opts?.reconnect ?? reconnectCtx.getStore()?.reconnect ?? false;
 	const maxAttempts = reconnect ? RECONNECT_MAX_ATTEMPTS : 2; // 2 => historical retry-once
@@ -228,7 +242,7 @@ export async function closeMaster(t: Pick<SshTarget, "remote" | "sshOptions" | "
 	// Best-effort teardown; ignore errors. Removing the socket after the control
 	// command keeps a stale/dead mux socket from being re-used on the next invocation.
 	const executed = await closeGuard(t.socket, opts, () =>
-		runSsh(["-O", "exit", ...t.sshOptions, ...baseSshOptions(t.socket), "--", t.remote], { timeout: 5 }).then(() => undefined, () => undefined),
+		runSsh(["-O", "exit", ...t.sshOptions, ...baseSshOptions(t.socket), "--", t.remote], { timeout: 5, authId: t.socket }).then(() => undefined, () => undefined),
 	);
 	if (executed && opts.unlinkSocket !== false) await unlink(t.socket).catch(() => {});
 }

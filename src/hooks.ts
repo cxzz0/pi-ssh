@@ -10,6 +10,7 @@ export function setupHooks(ctx: SshContext): void {
 
 	// --- startup flag ---
 	pi.on("session_start", async (_event, toolCtx) => {
+		refreshStatus(toolCtx);
 		ctx.updateToolActivation(!!getTarget());
 		const arg = pi.getFlag("ssh") as string | undefined;
 		if (arg) {

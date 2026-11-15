@@ -39,20 +39,22 @@
  *      support a clear action to prune finished jobs.
  *
  * Requirements:
- *   - SSH key-based auth (BatchMode=yes; no password prompts)
+ *   - SSH key-based auth (local masked key-unlock prompt in TUI; agent in headless mode)
  *   - bash on remote; python3 on remote for efficient in-place edit
  */
 
 import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { dirname, join } from "node:path";
-import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
+import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
 
 import type { Activation, ShellMode, SshTarget } from "./types";
 import { buildEnvExports, shQuote, toRemotePath, tokenizeSshArgs } from "./utils";
 import { setReconnectNotifier } from "./ssh/reconnect";
 import { closeMaster, remoteShell, runRemoteCommand, runSsh, setMasterRecycledNotifier, sshConnArgs, sshFailureMessage, supportsMultiplexing } from "./ssh/transport";
 import { resolveTarget } from "./ssh/target";
+import { disposeSshAuth } from "./ssh/auth";
+import { createPassphrasePrompt } from "./ssh/passphrase-ui";
 import { sendProcessMessage } from "./notify";
 import { createRender } from "./render";
 import type { SshContext } from "./context";
@@ -93,6 +95,7 @@ export default function (pi: ExtensionAPI) {
 	const emit = (content: string, details: Record<string, unknown>): void => sendProcessMessage(pi, content, details);
 
 	let target: SshTarget | null = null;
+	let authUiContext: ExtensionContext | undefined;
 	const get = () => target;
 
 	function statusLabel(t: SshTarget | null): string {
@@ -156,7 +159,7 @@ export default function (pi: ExtensionAPI) {
 
 	async function heartbeatProbe(t: SshTarget): Promise<{ ok: boolean; error?: string }> {
 		try {
-			const r = await runSsh([...sshConnArgs(t), remoteShell(t, "true", false)], { timeout: heartbeatTimeoutS });
+			const r = await runSsh([...sshConnArgs(t), remoteShell(t, "true", false)], { timeout: heartbeatTimeoutS, authId: t.socket });
 			if (r.code === 0 && !r.signal && !r.timedOut) return { ok: true };
 			const msg = r.stderr.toString().trim() || r.stdout.toString().trim() || sshFailureMessage(r);
 			return { ok: false, error: msg.split(/\r?\n/)[0] };
@@ -229,6 +232,7 @@ export default function (pi: ExtensionAPI) {
 	}
 
 	function refreshStatus(ctx: any) {
+		if (ctx?.mode) authUiContext = ctx;
 		if (ctx?.ui) uiRef = ctx.ui;
 		if (!reconnectStatusActive) renderSshStatus();
 		// Drive the heartbeat/process widget by connection state.
@@ -434,13 +438,14 @@ export default function (pi: ExtensionAPI) {
 	async function connect(arg: string): Promise<SshTarget> {
 		const expanded = expandProfile(arg);
 		const { remote, path, sshOptions, activation, shellMode } = parseConnectArg(expanded);
-		const t = await resolveTarget(remote, path, sshOptions, activation, shellMode);
+		const t = await resolveTarget(remote, path, sshOptions, activation, shellMode, { prompt: createPassphrasePrompt(authUiContext), signal: authUiContext?.signal });
 		annotateLocalSshConfig(t);
 		t.originArg = expanded.trim();
 		return t;
 	}
 
 	async function switchTarget(arg: string, options: {
+		signal?: AbortSignal;
 		fresh?: boolean;
 		heartbeatEnabled?: boolean;
 		heartbeatIntervalSeconds?: number;
@@ -458,7 +463,10 @@ export default function (pi: ExtensionAPI) {
 		}
 		let next: SshTarget;
 		try {
-			next = await resolveTarget(parsed.remote, parsed.path, parsed.sshOptions, parsed.activation, parsed.shellMode);
+			next = await resolveTarget(parsed.remote, parsed.path, parsed.sshOptions, parsed.activation, parsed.shellMode, {
+				prompt: createPassphrasePrompt(authUiContext), signal: options.signal ?? authUiContext?.signal,
+				reuseFrom: prev?.remote === parsed.remote && JSON.stringify(prev.sshOptions) === JSON.stringify(parsed.sshOptions) ? prev.socket : undefined,
+			});
 			annotateLocalSshConfig(next);
 		} catch (e) {
 			if (fresh && prev) {
@@ -484,6 +492,7 @@ export default function (pi: ExtensionAPI) {
 			if (prev) await ctx.tunnels.stopAll();
 		}
 		if (prev && !fresh) await closeMaster(prev);
+		if (prev) await disposeSshAuth(prev.socket);
 		target = next;
 		updateToolActivation(true);
 		if (options.heartbeatEnabled !== undefined) heartbeatEnabled = options.heartbeatEnabled;
@@ -503,13 +512,18 @@ export default function (pi: ExtensionAPI) {
 		poller.stopAll();
 		monitors.stopAll();
 		ctx.sync.stop();
-		if (target) {
-			await ctx.tunnels.stopAll();
-			await closeMaster(target);
+		const previous = target;
+		try {
+			if (previous) {
+				await ctx.tunnels.stopAll();
+				await closeMaster(previous);
+			}
+		} finally {
+			if (previous) await disposeSshAuth(previous.socket);
+			target = null;
+			updateToolActivation(false);
+			resetHeartbeatOnline();
 		}
-		target = null;
-		updateToolActivation(false);
-		resetHeartbeatOnline();
 	}
 
 

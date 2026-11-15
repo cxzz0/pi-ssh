@@ -436,6 +436,7 @@ Manage:
 	pi.registerCommand("ssh", {
 		description: "SSH remote dashboard/connect. Subcommands: status, doctor, reconnect, cd, save, profiles, help monitor, off.",
 		handler: async (args, cmdCtx) => {
+			refreshStatus(cmdCtx);
 			const arg = args.trim();
 
 			if (!arg) {

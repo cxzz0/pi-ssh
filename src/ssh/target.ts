@@ -7,11 +7,13 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { Activation, ShellKind, ShellMode, SshTarget } from "../types";
 import { shQuote } from "../utils";
+import { createSshAuth, disposeSshAuth, sealSshAuth, type SshAuthOptions } from "./auth";
 import { baseSshOptions, closeMaster, formatSshFailure, probePython, runSsh, wrapForShell } from "./transport";
 
-export async function resolveTarget(remote: string, path?: string, sshOptions: string[] = [], activation?: Activation, shellMode: ShellMode = "auto"): Promise<SshTarget> {
+export async function resolveTarget(remote: string, path?: string, sshOptions: string[] = [], activation?: Activation, shellMode: ShellMode = "auto", auth: SshAuthOptions = {}): Promise<SshTarget> {
 	const socket = join(tmpdir(), `pi-ssh-${randomBytes(4).toString("hex")}.sock`);
 	try {
+		await createSshAuth(socket, remote, auth);
 		const shellProbe = await probeLoginShell(socket, remote, sshOptions);
 		let shellKind: ShellKind = shellMode === "auto" ? shellProbe.shellKind : shellMode;
 		let shellNote = shellProbe.shellNote;
@@ -49,9 +51,11 @@ export async function resolveTarget(remote: string, path?: string, sshOptions: s
 			defaultEnv: activation?.env && Object.keys(activation.env).length ? activation.env : undefined,
 		};
 		t.hasPython = await probePython(t);
+		sealSshAuth(socket);
 		return t;
 	} catch (e) {
 		await closeMaster({ remote, sshOptions, socket });
+		await disposeSshAuth(socket);
 		throw e;
 	}
 }
@@ -64,7 +68,7 @@ export async function sshExecRaw(socket: string, remote: string, sshOptions: str
 		"--",
 		remote,
 		wrapForShell("bash", true, command),
-	]);
+	], { authId: socket });
 	if (r.code !== 0) {
 		throw new Error(formatSshFailure(r));
 	}
@@ -79,7 +83,7 @@ function classifyShell(shell: string): ShellKind {
 }
 
 async function probeLoginShell(socket: string, remote: string, sshOptions: string[]): Promise<{ loginShell: string; remoteHome: string; shellKind: ShellKind; shellNote?: string }> {
-	const primary = await runSsh([...sshOptions, ...baseSshOptions(socket), "--", remote, `printf '%s\\t%s\\n' "$SHELL" "$HOME"`], { timeout: 10 }).catch(() => null);
+	const primary = await runSsh([...sshOptions, ...baseSshOptions(socket), "--", remote, `printf '%s\\t%s\\n' "$SHELL" "$HOME"`], { timeout: 10, authId: socket }).catch(() => null);
 	const [rawShell = "", rawHome = ""] = primary?.code === 0 ? primary.stdout.toString().trim().split("\t") : [];
 	let loginShell = rawShell.trim();
 	let remoteHome = rawHome.trim();
@@ -97,7 +101,7 @@ async function probeLoginShell(socket: string, remote: string, sshOptions: strin
 }
 
 async function checkZshStartup(socket: string, remote: string, sshOptions: string[]): Promise<{ ok: boolean; code: number | null; timedOut: boolean; stderr?: string }> {
-	const r = await runSsh([...sshOptions, ...baseSshOptions(socket), "--", remote, wrapForShell("zsh", true, "echo __pi_ok__")], { timeout: 5 }).catch(() => null);
+	const r = await runSsh([...sshOptions, ...baseSshOptions(socket), "--", remote, wrapForShell("zsh", true, "echo __pi_ok__")], { timeout: 5, authId: socket }).catch(() => null);
 	if (!r) return { ok: false, code: null, timedOut: false };
 	const stdout = r.stdout.toString().replace(/\r?\n$/, "");
 	const stderr = r.stderr.toString().trim().split("\n").slice(0, 5).join("\n");

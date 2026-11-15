@@ -2,10 +2,9 @@
 // Remote operation factories (read/write/edit/ls/find/grep/bash) + in-place edit
 // ---------------------------------------------------------------------------
 
-import { spawn } from "node:child_process";
 import { join } from "node:path";
 import { remoteFindCommand, remoteGrepCommand } from "./search";
-import { resolveSshExecutable } from "./ssh/client";
+import { spawnSsh } from "./ssh/auth";
 import type {
 	BashOperations,
 	EditOperations,
@@ -166,7 +165,7 @@ export function createRemoteBashOps(t: SshTarget, localCwd: string, opts?: { tty
 						reject(new Error("aborted"));
 						return;
 					}
-					const child = spawn(resolveSshExecutable(), [...connArgs, remoteShell(t, cmd)], { stdio: ["ignore", "pipe", "pipe"], windowsHide: true });
+					const child = spawnSsh([...connArgs, remoteShell(t, cmd)], { stdio: ["ignore", "pipe", "pipe"] }, t.socket);
 					const out: Buffer[] = [];
 					const err: Buffer[] = [];
 					let timedOut = false;
@@ -176,11 +175,11 @@ export function createRemoteBashOps(t: SshTarget, localCwd: string, opts?: { tty
 								child.kill();
 							}, timeout * 1000)
 						: undefined;
-					child.stdout.on("data", (d) => {
+					child.stdout!.on("data", (d) => {
 						out.push(d);
 						onData(d);
 					});
-					child.stderr.on("data", (d) => {
+					child.stderr!.on("data", (d) => {
 						err.push(d);
 						onData(d);
 					});

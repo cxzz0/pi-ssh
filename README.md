@@ -47,8 +47,10 @@ Single files keep their paths both ways: `remotePath` / `localPath` may be a
 file (rename works) or a directory (trailing `/`), and missing parents are
 created. `ssh_push` respects `.gitignore`. Details in the sections below.
 
-Connection requirements: key-based SSH auth (no password prompts) and `bash`
-on the remote; `python3` on the remote enables the efficient in-place
+Connection requirements: key-based SSH auth and `bash` on the remote. Interactive
+Pi can unlock encrypted private keys in a local masked prompt; headless/RPC
+mode needs an agent with the key already unlocked. Server-password login is
+not supported. `python3` on the remote enables the efficient in-place
 `ssh_edit`. Full connection reference:
 
 ### Windows clients
@@ -93,14 +95,34 @@ Host aliases such as `/ssh svr` use the selected client's normal SSH config
 (on Windows OpenSSH, `%USERPROFILE%\.ssh\config`); `IdentityFile` supports
 Windows paths. No separate pi key configuration is needed.
 
-All connections use `BatchMode=yes`: pi cannot prompt for a server password
-or a private-key passphrase. If a key is encrypted, unlock it in an SSH agent
-before connecting. Windows OpenSSH, Git for Windows SSH and WSL SSH can use
-different agents and keys, so a successful WSL connection does not prove that
-the Windows key is unlocked.
+In **interactive Pi (TUI)**, connect normally with `/ssh svr` or `ssh_connect`.
+If OpenSSH needs a key passphrase, pi-ssh opens a local **masked input**. Enter
+the passphrase there; Enter submits, Escape cancels, and Ctrl+U clears it. A
+wrong passphrase can be retried up to three times per key. No administrator
+privileges, `ssh-add` command or Windows `ssh-agent` service are required.
 
-For Windows OpenSSH, enable and start the agent once in an **administrator
-PowerShell** (this changes the Windows service configuration):
+The passphrase is cached **only in process memory for the active connection**.
+A local, authenticated `SSH_ASKPASS` pipe supplies it to subsequent Windows
+SSH sessions, including commands, transfers, polling, sync and tunnels. A hard
+reconnect with the same host/options reuses the memory cache. Disconnect,
+switching targets, failed connection setup, `/reload` and session shutdown
+release the cache and helper resources. Helper scripts contain no credentials;
+the passphrase is not put in command arguments, environment variables, profiles,
+plaintext files, notifications or tool results. It is never sent to the model.
+Background operations use only the existing cache and never open dialogs.
+
+This flow answers **private-key passphrase prompts only**. It does not enable
+server passwords, keyboard-interactive authentication or automatic host-key
+confirmation. Without a local TUI (print/JSON/RPC mode), connections retain
+`BatchMode=yes` and require an already unlocked agent key. Never supply a key
+passphrase through chat, `ssh_connect` parameters or `--env`.
+
+#### Optional agent setup for headless/RPC use
+
+Windows OpenSSH, Git for Windows SSH and WSL SSH can use different agents and
+keys, so a successful WSL connection does not prove that the Windows key is
+unlocked. For Windows OpenSSH headless connections, enable and start the agent
+once in an **administrator PowerShell** (this changes the Windows service configuration):
 
 ```powershell
 Set-Service -Name ssh-agent -StartupType Automatic
@@ -117,7 +139,7 @@ at the local `ssh-add` prompt, never in a pi chat or tool argument:
 ```
 
 Replace the key and host alias as needed. Once the non-interactive check
-succeeds, retry `/ssh svr`. If authentication still fails, check the resolved
+succeeds, headless connections can use that agent too. If authentication still fails, check the resolved
 `IdentityFile` and `IdentityAgent` with the same client's `ssh -G svr`.
 
 To deliberately use a different SSH client (for example, Git SSH with its
@@ -546,8 +568,15 @@ creates and removes temporary directories without changing keys or SSH config:
 
 ```powershell
 $env:PI_SSH_WINDOWS_TARGET = "wsl"
-node --import tsx --test src/ssh/windows.integration.test.ts
+node --import tsx --test src/ssh/windows.integration.test.ts src/ssh/passphrase.integration.test.ts
 ```
+
+The passphrase integration test starts a disposable WSL sshd and creates its
+own encrypted key and isolated `authorized_keys` file. It disables the agent,
+checks wrong/correct input, masking, cache reuse across independent sessions,
+transfers, tunnels, reconnect and cancellation. It never changes the user's
+keys, SSH config or agent service. Portable tests also unlock a real temporary
+encrypted key using `ssh-keygen` through the local askpass helper.
 
 CI runs the portable suite on Windows and Linux. POSIX shell SSH shims are
 skipped on Windows; its native OpenSSH option parsing and tar/Git dry-run tests

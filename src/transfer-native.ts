@@ -8,7 +8,7 @@ import type { SshTarget } from "./types";
 import { runLocalProcess } from "./transfer";
 import { remoteShell, runRemoteCommand, sshConnArgs, sshFailureMessage } from "./ssh/transport";
 import { shQuote } from "./utils";
-import { resolveSshExecutable } from "./ssh/client";
+import { spawnSsh } from "./ssh/auth";
 
 export interface NativeTransferOptions {
 	delete?: boolean;
@@ -33,9 +33,10 @@ function tarExecutable(): string {
 
 // Archives stay on disk, not in runSsh's buffered stdout/stdin, so large syncs
 // do not require memory proportional to the transferred workspace.
-async function archiveProcess(command: string, args: string[], cwd: string, signal?: AbortSignal, input?: string, output?: string): Promise<void> {
+async function archiveProcess(command: string, args: string[], cwd: string, signal?: AbortSignal, input?: string, output?: string, authId?: string): Promise<void> {
 	if (signal?.aborted) throw new Error("aborted");
-	const child = spawn(command, args, { cwd, stdio: [input ? "pipe" : "ignore", output ? "pipe" : "ignore", "pipe"], windowsHide: true });
+	const options = { cwd, stdio: [input ? "pipe" : "ignore", output ? "pipe" : "ignore", "pipe"] as ["pipe" | "ignore", "pipe" | "ignore", "pipe"], windowsHide: true };
+	const child = authId ? spawnSsh(args, options, authId) : spawn(command, args, options);
 	let stderr = "";
 	child.stderr!.on("data", (data) => { stderr = (stderr + data.toString()).slice(-8192); });
 	const abort = () => { child.kill(); };
@@ -112,7 +113,7 @@ export async function runTarTransfer(localCwd: string, t: SshTarget, source: str
 			directory = kind.stdout.toString() === "d";
 			fileName = posix.basename(remoteSource);
 			const args = ["-cf", "-", "-C", directory ? remoteSource : posix.dirname(remoteSource), ...excludes, "--", directory ? "." : fileName];
-			await archiveProcess(resolveSshExecutable(), [...sshConnArgs(t), remoteShell(t, `tar ${args.map(shQuote).join(" ")}`, false)], localCwd, signal, undefined, archive);
+			await archiveProcess("ssh", [...sshConnArgs(t), remoteShell(t, `tar ${args.map(shQuote).join(" ")}`, false)], localCwd, signal, undefined, archive, t.socket);
 		}
 		const listing = await runLocalProcess(localCwd, tarExecutable(), ["-tf", archive], signal);
 		if (listing.code !== 0) throw new Error(`Could not read tar archive: ${listing.stderr.toString().trim()}`);
@@ -125,7 +126,7 @@ export async function runTarTransfer(localCwd: string, t: SshTarget, source: str
 					const target = remoteDest.endsWith("/") ? posix.join(remoteDest, fileName) : remoteDest;
 					command = `stage=$(mktemp -d) && trap 'rm -rf -- "$stage"' EXIT && tar -xf - -C "$stage" && mkdir -p -- ${shQuote(posix.dirname(target))} && mv -- "$stage"/${shQuote(fileName)} ${shQuote(target)}`;
 				}
-				await archiveProcess(resolveSshExecutable(), [...sshConnArgs(t), remoteShell(t, command, false)], localCwd, signal, archive);
+				await archiveProcess("ssh", [...sshConnArgs(t), remoteShell(t, command, false)], localCwd, signal, archive, undefined, t.socket);
 			} else if (directory) {
 				await mkdir(dest, { recursive: true });
 				await archiveProcess(tarExecutable(), ["-xf", archive, "-C", dest], localCwd, signal);

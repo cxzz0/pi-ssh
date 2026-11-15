@@ -30,6 +30,7 @@ export interface SshContext {
 	// connection actions (mutate the active target inside index.ts core)
 	connect(arg: string): Promise<SshTarget>;
 	switchTarget(arg: string, options?: {
+		signal?: AbortSignal;
 		fresh?: boolean;
 		heartbeatEnabled?: boolean;
 		heartbeatIntervalSeconds?: number;

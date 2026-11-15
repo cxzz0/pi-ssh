@@ -70,6 +70,8 @@ export interface RunResult {
 }
 
 export interface RunOptions {
+	/** Internal key-unlock context; never a passphrase. */
+	authId?: string;
 	timeout?: number;
 	stdin?: string | Buffer;
 	signal?: AbortSignal;

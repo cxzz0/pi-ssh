@@ -32,13 +32,13 @@ const failure = (patch: Partial<RunResult> = {}): RunResult => ({
 	stderr: Buffer.from("user@host: Permission denied (publickey,password)."), ...patch,
 });
 
-test("authentication failures explain non-interactive encrypted-key authentication", () => {
+test("authentication failures explain local key unlock and headless agent fallback", () => {
 	const message = formatSshFailure(failure(), "win32");
 	assert.match(message, /^SSH failed \(255\): user@host: Permission denied/);
-	assert.match(message, /BatchMode=yes/);
-	assert.match(message, /If your key is encrypted/);
-	assert.match(message, /Windows ssh-agent service/);
-	assert.match(message, /Git\/WSL agents are separate/);
+	assert.match(message, /local masked prompt/);
+	assert.match(message, /headless\/RPC/);
+	assert.match(message, /Never put a passphrase in chat or tool arguments/);
+	assert.match(message, /Windows OpenSSH, Git SSH and WSL/);
 	assert.doesNotMatch(formatSshFailure(failure(), "linux"), /Windows/);
 });
 

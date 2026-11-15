@@ -379,9 +379,9 @@ export async function runSshDoctor(target?: SshTarget | null): Promise<string> {
 			`SSH client: ${resolveSshExecutable()}`,
 			`Default SSH config: ${defaultSshConfigPath()} (overridable with -F)`,
 			"Transport: Windows (independent sessions).",
-			"Authentication: BatchMode=yes; encrypted keys must be unlocked in the selected client's agent.",
-			"Windows OpenSSH uses the Windows ssh-agent service; Git/WSL agents are separate.",
-			"For Windows OpenSSH, use Windows OpenSSH ssh-add.exe to load keys; see README.md (Windows clients).",
+			"Authentication: interactive Pi unlocks encrypted keys in a local masked prompt (no ssh-agent service required).",
+			"Unlocked key passphrases stay in memory until disconnect; subsequent sessions use a local SSH_ASKPASS helper.",
+			"Headless/RPC connections require preloaded agent keys. Windows OpenSSH, Git SSH and WSL agents are separate.",
 			"ControlMaster, ControlPath, ControlPersist and ssh -O are not used on Windows.",
 			"Tunnels use dedicated ssh -N -L processes; transfers use tar over SSH.",
 			"Remote requirements: bash; python3 for find/ls/edit; tar for transfers."];
