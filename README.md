@@ -156,11 +156,17 @@ continues to use independent sessions even when an alternate client is selected.
 
 ### Tools and prompt footprint
 
-When disconnected, only `ssh_connect` and `ssh_status` stay active. The other
-15 tools (including `ssh_disconnect`) are hidden using pi's `setActiveTools`,
-so their snippets/guidelines are omitted from pi's system prompt. Connecting
-restores the previously active remote tools; disconnecting hides them again.
-Local tools and other extensions' activation choices are preserved.
+When disconnected, only `ssh_connect` and `ssh_status` stay active. Connecting
+restores the previous SSH tool selection. If Pi resumed a session with no SSH
+operations selected, a successful connect selects the registered SSH tools.
+Local tools and tools excluded from registration are unaffected.
+
+If Pi shows a connection but `ssh_bash` is missing, `ssh_status` reports whether
+it is registered and selected. Call `ssh_status` with `restoreTools: true` once
+to reselect registered SSH tools without reconnecting. If Pi selects it but
+omits its direct declaration (for example, Codemode-only mode), use
+`tools.ssh_bash` through Codemode, or report the missing tool rather than
+retrying the connection or running the command locally.
 
 Local `find`/`grep` and `fffind`/`ffgrep` are never replaced or redirected.
 Use `ssh_find`/`ssh_grep` for remote searches: path globs support zero-depth

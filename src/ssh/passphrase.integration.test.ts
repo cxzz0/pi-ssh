@@ -79,7 +79,7 @@ test("encrypted Windows key: masked prompt, wrong/correct retry, independent ses
 		registerFlag() {}, registerCommand() {},
 		registerTool(tool: any) { tools.set(tool.name, tool); active.push(tool.name); },
 		on(name: string, handler: Function) { hooks.set(name, handler); },
-		getFlag() {}, getActiveTools: () => active, setActiveTools: (names: string[]) => { active = names; }, sendMessage() {},
+		getFlag() {}, getAllTools: () => [...tools.values()], getActiveTools: () => active, setActiveTools: (names: string[]) => { active = names; }, sendMessage() {},
 	} as any);
 	let prompts = 0;
 	let cancel = false;

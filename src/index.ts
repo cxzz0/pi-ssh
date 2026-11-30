@@ -85,7 +85,7 @@ export default function (pi: ExtensionAPI) {
 	pi.registerFlag("ssh", { description: "SSH remote, e.g. user@host[:/path], -i key user@host, optionally with --activate <cmd> / --env K=V", type: "string" });
 
 	const localCwd = process.cwd();
-	const updateToolActivation = createToolActivation(pi);
+	const { update: updateToolActivation, restore: restoreSshTools } = createToolActivation(pi);
 
 	// Background ssh_process notification poller (owns pollers + latestStartByName).
 	const poller = createPollerManager(pi);
@@ -494,7 +494,7 @@ export default function (pi: ExtensionAPI) {
 		if (prev && !fresh) await closeMaster(prev);
 		if (prev) await disposeSshAuth(prev.socket);
 		target = next;
-		updateToolActivation(true);
+		updateToolActivation(true, { recoverEmpty: true });
 		if (options.heartbeatEnabled !== undefined) heartbeatEnabled = options.heartbeatEnabled;
 		if (options.heartbeatIntervalSeconds !== undefined) heartbeatPollMs = options.heartbeatIntervalSeconds * 1000;
 		if (options.heartbeatTimeoutSeconds !== undefined) heartbeatTimeoutS = options.heartbeatTimeoutSeconds;
@@ -584,6 +584,7 @@ export default function (pi: ExtensionAPI) {
 		localCwd,
 		getTarget: get,
 		updateToolActivation,
+		restoreSshTools,
 		requireTarget,
 		poller,
 		monitors,

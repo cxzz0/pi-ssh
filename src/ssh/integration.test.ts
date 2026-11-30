@@ -61,7 +61,7 @@ test("real OpenSSH: extension activation, file/search tools, native transfers an
 		registerFlag() {}, registerCommand() {},
 		registerTool(tool: any) { tools.set(tool.name, tool); active.push(tool.name); },
 		on(name: string, handler: Function) { hooks.set(name, handler); },
-		getFlag() {}, getActiveTools: () => active, setActiveTools: (names: string[]) => { active = names; },
+		getFlag() {}, getAllTools: () => [...tools.values()], getActiveTools: () => active, setActiveTools: (names: string[]) => { active = names; },
 		sendMessage() {},
 	} as any);
 	const toolCtx = { ui: { notify() {}, setStatus() {}, setWidget() {}, theme: { fg: (_color: string, value: string) => value } } };

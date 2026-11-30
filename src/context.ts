@@ -19,6 +19,8 @@ export interface SshContext {
 	/** Live getter for the active target (null when disconnected). */
 	getTarget(): SshTarget | null;
 	updateToolActivation(connected: boolean): void;
+	/** Restore the SSH tool selection without touching the active connection. */
+	restoreSshTools(): void;
 	/** Active target or throw a connect-first error. */
 	requireTarget(): SshTarget;
 	poller: PollerManager;
