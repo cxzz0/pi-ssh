@@ -1,6 +1,8 @@
 import type { ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { CURSOR_MARKER, decodeKittyPrintable, isKeyRelease, matchesKey, renderFakeCursor, truncateToWidth } from "@earendil-works/pi-tui";
-import type { PassphrasePrompt, PassphraseRequest } from "./auth";
+import type { HostKeyPrompt, PassphrasePrompt, PassphraseRequest } from "./auth";
+
+const safeText = (text: string) => text.replace(/[\p{Cc}\p{Cf}]/gu, " ");
 
 // A deliberately small input with no history, undo stack, clipboard integration
 // or reveal action. Plaintext is never passed to a text-rendering component.
@@ -47,16 +49,16 @@ export class MaskedPassphraseInput {
 	}
 	invalidate(): void {}
 	render(width: number): string[] {
-		const safeText = (text: string) => text.replace(/[\x00-\x1f\x7f-\x9f]/g, " ");
+		const password = this.request.mode === "password";
 		const bullets = "•".repeat(Math.min([...this.value].length, Math.max(0, width - 4)));
 		const cursor = (this.focused ? CURSOR_MARKER : "") + renderFakeCursor(" ");
 		return [
-			this.color("accent", `Unlock SSH private key — ${safeText(this.request.remote)}`),
+			this.color("accent", `${password ? "SSH account password" : "Unlock SSH private key"} — ${safeText(this.request.remote)}`),
 			safeText(this.request.prompt),
-			...(this.request.retry ? [this.color("warning", "Incorrect passphrase. Try again, or Escape to cancel.")] : []),
+			...(this.request.retry ? [this.color("warning", `Incorrect ${password ? "password" : "passphrase"}. Try again, or Escape to cancel.`)] : []),
 			`> ${bullets}${cursor}`,
-			this.color("dim", "Enter unlocks · Escape cancels · Ctrl+U clears"),
-			this.color("dim", "Kept in memory until disconnect; never saved or sent to the model."),
+			this.color("dim", "Enter submits · Escape cancels · Ctrl+U clears"),
+			this.color("dim", password ? "Sent to the verified SSH server, never saved or sent to the model." : "Kept in memory until disconnect; never saved or sent to the model."),
 		].map((line) => truncateToWidth(line, width));
 	}
 }
@@ -75,6 +77,45 @@ export function createPassphrasePrompt(ctx?: ExtensionContext): PassphrasePrompt
 			request.signal.addEventListener("abort", cancel, { once: true });
 			if (request.signal.aborted) queueMicrotask(cancel);
 			return input;
-		}, { blocked: { kind: "auth", message: `Unlock SSH key for ${request.remote}` } });
+		}, { blocked: { kind: "auth", message: `${request.mode === "password" ? "Enter SSH password" : "Unlock SSH key"} for ${safeText(request.remote)}` } });
+	};
+}
+
+export function createHostKeyPrompt(ctx?: ExtensionContext): HostKeyPrompt | undefined {
+	if (ctx?.mode !== "tui" || typeof ctx.ui?.custom !== "function") return undefined;
+	return async (request) => {
+		if (request.signal.aborted) return false;
+		return ctx.ui.custom<boolean>((_tui, theme, _kb, done) => {
+			let finished = false;
+			const cancel = () => finish(false);
+			const finish = (trusted: boolean) => {
+				if (finished) return;
+				finished = true;
+				request.signal.removeEventListener("abort", cancel);
+				done(trusted && !request.signal.aborted);
+			};
+			request.signal.addEventListener("abort", cancel, { once: true });
+			if (request.signal.aborted) queueMicrotask(cancel);
+			return {
+				handleInput(data) {
+					if (isKeyRelease(data)) return;
+					if (matchesKey(data, "y")) finish(true);
+					else if (matchesKey(data, "n") || matchesKey(data, "escape") || matchesKey(data, "ctrl+c")) cancel();
+				},
+				render(width) {
+					const columns = Math.max(1, width);
+					const fingerprint = request.fingerprint.match(new RegExp(`.{1,${columns}}`, "g")) ?? [];
+					return [
+						theme.fg("warning", `Verify new SSH host — ${safeText(request.remote)}`),
+						`${request.algorithm} host key fingerprint:`,
+						...fingerprint,
+						"Compare with the fingerprint from a trusted source.",
+						"Match: press y · Cancel: n or Esc",
+					].map((line) => truncateToWidth(line, width));
+				},
+				invalidate() {},
+				dispose() { request.signal.removeEventListener("abort", cancel); },
+			};
+		}, { blocked: { kind: "auth", message: `Verify the SSH host key for ${safeText(request.remote)}` } });
 	};
 }

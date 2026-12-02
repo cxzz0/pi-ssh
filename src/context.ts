@@ -5,7 +5,7 @@
 // giant lexical closure.
 // ---------------------------------------------------------------------------
 
-import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
+import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
 import type { SshTarget } from "./types";
 import type { PollerManager } from "./poller";
 import type { MonitorManager } from "./monitor";
@@ -32,6 +32,8 @@ export interface SshContext {
 	// connection actions (mutate the active target inside index.ts core)
 	connect(arg: string): Promise<SshTarget>;
 	switchTarget(arg: string, options?: {
+		/** Passed only by human-facing /ssh UI handlers. */
+		localUi?: ExtensionContext;
 		signal?: AbortSignal;
 		fresh?: boolean;
 		heartbeatEnabled?: boolean;
@@ -39,6 +41,11 @@ export interface SshContext {
 		heartbeatTimeoutSeconds?: number;
 	}): Promise<SshTarget>;
 	disconnect(): Promise<void>;
+	passwordLogin: {
+		enabled(): boolean;
+		active(): boolean;
+		setEnabled(enabled: boolean): Promise<void>;
+	};
 	refreshStatus(toolCtx: any): void;
 	connectedText(t: SshTarget): string;
 	statusLabel(t: SshTarget | null): string;

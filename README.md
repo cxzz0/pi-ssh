@@ -47,11 +47,11 @@ Single files keep their paths both ways: `remotePath` / `localPath` may be a
 file (rename works) or a directory (trailing `/`), and missing parents are
 created. `ssh_push` respects `.gitignore`. Details in the sections below.
 
-Connection requirements: key-based SSH auth and `bash` on the remote. Interactive
-Pi can unlock encrypted private keys in a local masked prompt; headless/RPC
-mode needs an agent with the key already unlocked. Server-password login is
-not supported. `python3` on the remote enables the efficient in-place
-`ssh_edit`. Full connection reference:
+Connections require `bash` on the remote and use SSH keys by default. Interactive
+Pi can unlock encrypted private keys in a local masked prompt. Headless/RPC
+mode requires non-interactive key authentication. Interactive users can opt in
+to [password login](#optional-password-login). `python3` on the remote enables
+the efficient in-place `ssh_edit`.
 
 ### Windows clients
 
@@ -182,6 +182,7 @@ even when searching a repository subdirectory or Git worktree.
 /ssh --fresh root@host                            # hard reconnect: fresh login session
 /ssh reconnect                                    # hard reconnect the current target
 /ssh status                                       # print current connection status
+/ssh settings                                     # open dashboard settings
 /ssh doctor                                       # diagnose local SSH mux config and pi sockets
 /ssh cd subdir/or/abs/path                        # move remote cwd (no reconnect)
 /ssh profiles                                     # list saved profiles
@@ -222,6 +223,34 @@ user-side master and pi's private sockets are live/dead, prints the exact
 `ssh -O exit ...` command to refresh the terminal master, and shows the current
 shell/env-stale state. It never edits config and never closes sockets.
 
+### Optional password login
+
+Account-password login is off by default. Open `/ssh` and press `s` for
+**Settings**, then press Enter to turn **Password login** on. `/ssh settings`
+opens the same page directly. The choice takes effect immediately and is saved
+in `~/.pi/ssh-settings.json`; the file stores the switch, not the password.
+
+To connect, return to the dashboard, press `n`, and choose **connect with a
+password…**. Enter the destination in the prefilled command, for example
+`/ssh --password user@192.0.2.10`.
+
+On a first connection, compare the displayed host-key fingerprint with a trusted
+source. Press `y` only if it matches; a changed host key is rejected. Enter the
+account password in the masked prompt, not in the command or in chat. Ordinary
+`/ssh user@host` still uses keys, even with the switch on. `ssh_connect`, the
+startup `--ssh` flag, and headless/RPC sessions cannot start a password connection.
+This mode is for direct connections using SSH password authentication, not jump
+hosts, keyboard-interactive authentication, or MFA.
+
+On Unix, pi-ssh discards the password after setup and reuses the authenticated
+ControlMaster. On Windows, subsequent commands and transfers authenticate in new
+SSH sessions, so pi-ssh keeps the password only in memory for the active
+connection. Disconnect with `/ssh off` to clear it; switching targets or closing
+Pi also clears it. Turning Password login off prompts you to confirm before
+closing the current password connection. Key-based connections stay open.
+Background operations never open a dialog. If a new login is needed, use
+`/ssh reconnect` and enter the password again.
+
 ### Dashboard (`/ssh` with no args)
 
 Bare `/ssh` opens an interactive overlay instead of a one-line status:
@@ -230,7 +259,7 @@ Bare `/ssh` opens an interactive overlay instead of a one-line status:
 - a live process table (refreshes every ~2s) with status, runtime, pid
 - keys: `↑↓` select · `enter` live output (esc back) · `k` kill · `c` clear
   finished · `r` refresh · `n` connect (profile picker) · `R` hard reconnect ·
-  `d` disconnect · `w` cwd · `y` toggle sync · `q`/`esc` close
+  `d` disconnect · `w` cwd · `y` toggle sync · `s` settings · `q`/`esc` close
 
 When connected, a compact `ssh: N running` widget shows above the editor whenever
 remote jobs are running, so activity is visible without opening the dashboard.

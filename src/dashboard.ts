@@ -19,6 +19,7 @@ export function setupDashboard(ctx: SshContext): void {
 		requireTarget,
 		switchTarget,
 		disconnect,
+		passwordLogin,
 		refreshStatus,
 		connectedText,
 		statusLabel,
@@ -63,7 +64,7 @@ Manage:
   ssh_monitor list | pause/resume/remove id=<mon_id> | attach
 `;
 
-	type DashMode = "main" | "connect" | "output";
+	type DashMode = "main" | "connect" | "settings" | "output";
 	const DASH_MAX_ROWS = 12;
 	const DASH_OUT_MAX_BYTES = 16 * 1024;
 
@@ -77,6 +78,11 @@ Manage:
 		private polling = false;
 		// connect sub-view
 		private connectList: SelectList | null = null;
+		// settings sub-view
+		private passwordEnabled: boolean | null = null;
+		private settingsFeedback = "";
+		private savingSettings = false;
+		private confirmPasswordOff = false;
 		// output sub-view
 		private outId: string | null = null;
 		private outName = "";
@@ -88,7 +94,9 @@ Manage:
 			private theme: any,
 			private ctx: any,
 			private close: () => void,
+			startInSettings: boolean,
 		) {
+			if (startInSettings) this.enterSettings();
 			this.pollTimer = setInterval(() => void this.poll(), 2000);
 			this.pollTimer.unref?.();
 			void this.poll();
@@ -127,6 +135,7 @@ Manage:
 		render(width: number): string[] {
 			if (this.mode === "output") return this.renderOutput(width);
 			if (this.mode === "connect") return this.renderConnect(width);
+			if (this.mode === "settings") return this.renderSettings(width);
 			return this.renderMain(width);
 		}
 
@@ -140,7 +149,7 @@ Manage:
 				push("");
 				push(`  ${T.fg("warning", "\u25cb not connected")}`);
 				push("");
-				push(`  ${T.fg("dim", "n connect \u00b7 q close")}`);
+				push(`  ${T.fg("dim", "n connect \u00b7 s settings \u00b7 q close")}`);
 				push(this.rule(width));
 				return out;
 			}
@@ -182,7 +191,8 @@ Manage:
 			}
 			push("");
 			push(`  ${T.fg("dim", "enter output \u00b7 k kill \u00b7 c clear \u00b7 r refresh")}`);
-			push(`  ${T.fg("dim", "n connect \u00b7 R reconnect \u00b7 d disconnect \u00b7 w cwd \u00b7 y sync \u00b7 q close")}`);
+			push(`  ${T.fg("dim", "n connect \u00b7 R reconnect \u00b7 d disconnect \u00b7 w cwd \u00b7 y sync")}`);
+			push(`  ${T.fg("dim", "s settings \u00b7 q close")}`);
 			push(this.rule(width));
 			return out;
 		}
@@ -195,6 +205,29 @@ Manage:
 			out.push(truncateToWidth(`  ${T.fg("dim", "\u2191\u2193 navigate \u00b7 enter select \u00b7 esc back")}`, width));
 			out.push(truncateToWidth(this.rule(width), width));
 			return out;
+		}
+
+		private renderSettings(width: number): string[] {
+			const T = this.theme;
+			const status = this.passwordEnabled === null ? T.fg("warning", "Unavailable")
+				: this.passwordEnabled ? T.fg("success", "On") : T.fg("dim", "Off");
+			const out = [
+				this.rule(width, "SSH \u203a Settings"),
+				`  Password login: ${status}`,
+				"  Allows explicit password connections in this TUI.",
+				"  Regular connections still use keys.",
+			];
+			if (this.confirmPasswordOff) {
+				out.push("", T.fg("warning", "  Turning this off disconnects the password session."));
+				out.push(T.fg("dim", "  y confirm \u00b7 esc cancel"));
+			} else if (this.savingSettings) {
+				out.push("", T.fg("dim", "  Applying settings\u2026"));
+			} else {
+				if (this.settingsFeedback) out.push(`  ${this.settingsFeedback}`);
+				out.push("", T.fg("dim", this.passwordEnabled === null ? "  esc back" : "  enter toggle \u00b7 esc back"));
+			}
+			out.push(this.rule(width));
+			return out.map((line) => truncateToWidth(line, width));
 		}
 
 		private renderOutput(width: number): string[] {
@@ -218,6 +251,7 @@ Manage:
 		handleInput(data: string): void {
 			if (this.mode === "output") return this.handleOutputInput(data);
 			if (this.mode === "connect") return this.handleConnectInput(data);
+			if (this.mode === "settings") return this.handleSettingsInput(data);
 			this.handleMainInput(data);
 		}
 
@@ -237,6 +271,8 @@ Manage:
 				void this.poll(true);
 			} else if (data === "n") {
 				this.enterConnect();
+			} else if (data === "s") {
+				this.enterSettings();
 			} else if (data === "R") {
 				void this.doHardReconnect();
 			} else if (data === "d") {
@@ -288,6 +324,59 @@ Manage:
 			}
 		}
 
+		private enterSettings(): void {
+			this.mode = "settings";
+			this.confirmPasswordOff = false;
+			this.settingsFeedback = "";
+			this.readPasswordSetting();
+		}
+
+		private readPasswordSetting(): void {
+			try { this.passwordEnabled = passwordLogin.enabled(); }
+			catch (error) {
+				this.passwordEnabled = null;
+				this.settingsFeedback = this.theme.fg("warning", error instanceof Error ? error.message : String(error));
+			}
+		}
+
+		private handleSettingsInput(data: string): void {
+			if (this.savingSettings) return;
+			if (matchesKey(data, Key.escape) || data === "q") {
+				if (this.confirmPasswordOff) this.confirmPasswordOff = false;
+				else this.mode = "main";
+				return;
+			}
+			if (this.confirmPasswordOff) {
+				if (matchesKey(data, "y")) {
+					this.confirmPasswordOff = false;
+					void this.savePasswordSetting(false);
+				}
+				return;
+			}
+			if (this.passwordEnabled === null || !matchesKey(data, Key.enter)) return;
+			if (this.passwordEnabled && passwordLogin.active()) {
+				this.confirmPasswordOff = true;
+				return;
+			}
+			void this.savePasswordSetting(!this.passwordEnabled);
+		}
+
+		private async savePasswordSetting(enabled: boolean): Promise<void> {
+			const disconnecting = !enabled && passwordLogin.active();
+			this.savingSettings = true;
+			try {
+				await passwordLogin.setEnabled(enabled);
+				this.settingsFeedback = this.theme.fg("dim", disconnecting ? "Saved. Password session disconnected." : "Saved.");
+			} catch (error) {
+				this.settingsFeedback = this.theme.fg("warning", error instanceof Error ? error.message : String(error));
+			} finally {
+				this.readPasswordSetting();
+				this.savingSettings = false;
+				refreshStatus(this.ctx);
+				this.tui.requestRender();
+			}
+		}
+
 		private enterConnect(): void {
 			let names: string[] = [];
 			try {
@@ -295,8 +384,11 @@ Manage:
 			} catch {
 				/* corrupt profiles file: offer manual connect only */
 			}
-			const items: SelectItem[] = names.map((n) => ({ value: `@${n}`, label: `@${n}`, description: "saved profile" }));
-			items.push({ value: "__new__", label: "type new connection\u2026", description: "prefill /ssh in the editor" });
+			const items: SelectItem[] = [{ value: "__new__", label: "connect with a key\u2026", description: "prefill /ssh in the editor" }];
+			try {
+				if (passwordLogin.enabled()) items.push({ value: "__password__", label: "connect with a password\u2026", description: "prefill /ssh --password in the editor" });
+			} catch { /* Settings reports the error; leave password login unavailable. */ }
+			for (const name of names) items.push({ value: `@${name}`, label: `@${name}`, description: "saved profile" });
 			if (getTarget()) items.push({ value: "__fresh__", label: "hard reconnect", description: "close pi ControlMaster and create a fresh login session" });
 			if (getTarget()) items.push({ value: "__off__", label: "disconnect", description: "close the active SSH connection" });
 			const list = new SelectList(items, Math.min(items.length, 10), selectListTheme(this.theme));
@@ -315,8 +407,8 @@ Manage:
 		}
 
 		private async onConnectSelect(value: string): Promise<void> {
-			if (value === "__new__") {
-				this.ctx.ui.setEditorText("/ssh ");
+			if (value === "__new__" || value === "__password__") {
+				this.ctx.ui.setEditorText(value === "__password__" ? "/ssh --password " : "/ssh ");
 				this.close();
 				return;
 			}
@@ -331,7 +423,7 @@ Manage:
 				return;
 			}
 			try {
-				await switchTarget(value);
+				await switchTarget(value, { localUi: this.ctx });
 				refreshStatus({ ui: this.ctx.ui });
 				this.sel = 0;
 				this.top = 0;
@@ -354,7 +446,7 @@ Manage:
 			if (!t) return;
 			const arg = t.originArg || `${t.remote}:${shQuote(t.remoteCwd)}`;
 			try {
-				await switchTarget(arg, { fresh: true });
+				await switchTarget(arg, { fresh: true, localUi: this.ctx });
 				refreshStatus({ ui: this.ctx.ui });
 				this.err = null;
 				this.sel = 0;
@@ -407,10 +499,10 @@ Manage:
 		}
 	}
 
-	async function openSshDashboard(uiCtx: any): Promise<void> {
-		if (typeof uiCtx?.ui?.custom !== "function") {
+	async function openSshDashboard(uiCtx: any, startInSettings = false): Promise<void> {
+		if (uiCtx?.mode !== "tui" || typeof uiCtx.ui?.custom !== "function") {
 			const t = getTarget();
-			uiCtx.ui.notify(t ? statusLabel(t) : "SSH: not connected", "info");
+			uiCtx.ui.notify(startInSettings ? "SSH settings are available in the local Pi TUI." : t ? statusLabel(t) : "SSH: not connected", "info");
 			return;
 		}
 		await uiCtx.ui.custom(
@@ -418,10 +510,11 @@ Manage:
 				const dash = new SshDashboard(tui, theme, uiCtx, () => {
 					dash.stop();
 					done(null);
-				});
+				}, startInSettings);
 				return {
 					render: (w: number) => dash.render(w),
 					invalidate: () => dash.invalidate(),
+					dispose: () => dash.stop(),
 					handleInput: (d: string) => {
 						dash.handleInput(d);
 						tui.requestRender();
@@ -434,13 +527,13 @@ Manage:
 
 	// --- runtime connect/disconnect/status ---
 	pi.registerCommand("ssh", {
-		description: "SSH remote dashboard/connect. Subcommands: status, doctor, reconnect, cd, save, profiles, help monitor, off.",
+		description: "SSH remote dashboard/connect. Subcommands: settings, status, doctor, reconnect, cd, save, profiles, help monitor, off.",
 		handler: async (args, cmdCtx) => {
 			refreshStatus(cmdCtx);
 			const arg = args.trim();
 
-			if (!arg) {
-				await openSshDashboard(cmdCtx);
+			if (!arg || arg === "settings") {
+				await openSshDashboard(cmdCtx, arg === "settings");
 				return;
 			}
 
@@ -469,7 +562,7 @@ Manage:
 					return;
 				}
 				try {
-					const next = await switchTarget(t.originArg || `${t.remote}:${shQuote(t.remoteCwd)}`, { fresh: true });
+					const next = await switchTarget(t.originArg || `${t.remote}:${shQuote(t.remoteCwd)}`, { fresh: true, localUi: cmdCtx });
 					refreshStatus(cmdCtx);
 					cmdCtx.ui.notify(`SSH hard reconnected (fresh login):\n${connectedText(next)}`, "info");
 				} catch (e) {
@@ -528,7 +621,7 @@ Manage:
 			}
 
 			try {
-				const next = await switchTarget(arg);
+				const next = await switchTarget(arg, { localUi: cmdCtx });
 				refreshStatus(cmdCtx);
 				cmdCtx.ui.notify(connectedText(next), "info");
 			} catch (e) {

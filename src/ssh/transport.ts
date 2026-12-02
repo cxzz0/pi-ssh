@@ -5,7 +5,7 @@
 import { unlink } from "node:fs/promises";
 import type { RunOptions, RunResult, ShellKind, SshTarget } from "../types";
 import { shQuote } from "../utils";
-import { assertSshAuthActive, spawnSsh, sshAuthSignal } from "./auth";
+import { assertSshAuthActive, spawnSsh, sshAuthSignal, usesWindowsHostKeyRelay } from "./auth";
 import {
 	abortableSleep,
 	backoffDelay,
@@ -23,6 +23,7 @@ export function runSsh(args: string[], opts?: RunOptions): Promise<RunResult> {
 			reject(new Error("aborted"));
 			return;
 		}
+		const hideFingerprintProbeLogs = usesWindowsHostKeyRelay(opts?.authId);
 		const child = spawnSsh(args, { stdio: [opts?.stdin === undefined ? "ignore" : "pipe", "pipe", "pipe"] }, opts?.authId, (waiting) => pauseForPrompt(waiting));
 		const out: Buffer[] = [];
 		const err: Buffer[] = [];
@@ -51,7 +52,7 @@ export function runSsh(args: string[], opts?: RunOptions): Promise<RunResult> {
 			timer = setTimeout(() => { timedOut = true; terminate(); }, remainingMs);
 		};
 		// Pause the operation timeout only while the local user is entering a
-		// passphrase. A slow or stuck network/authentication still times out.
+		// credential or verifying a host key. Network/authentication still times out.
 		const pauseForPrompt = (waiting: boolean) => {
 			if (settled) return;
 			if (waiting) {
@@ -75,7 +76,11 @@ export function runSsh(args: string[], opts?: RunOptions): Promise<RunResult> {
 			opts?.signal?.removeEventListener("abort", onAbort);
 			try { assertSshAuthActive(opts?.authId); }
 			catch (error) { reject(error); return; }
-			resolve({ code, signal: closeSignal, stdout: Buffer.concat(out), stderr: Buffer.concat(err), timedOut });
+			const stderr = Buffer.concat(err);
+			const detail = hideFingerprintProbeLogs
+				? Buffer.from(stderr.toString().replace(/^debug[123]:[^\n]*\n?/gm, ""))
+				: stderr;
+			resolve({ code, signal: closeSignal, stdout: Buffer.concat(out), stderr: detail, timedOut });
 		});
 		if (opts?.stdin !== undefined) {
 			child.stdin!.on("error", (e) => {
@@ -90,12 +95,11 @@ export function runSsh(args: string[], opts?: RunOptions): Promise<RunResult> {
 	});
 }
 
-/** Defaults are non-interactive; a registered local key-unlock context overrides
- * BatchMode at spawn time without enabling server password authentication. */
 export function supportsMultiplexing(platform: NodeJS.Platform = process.platform): boolean {
 	return platform !== "win32";
 }
 
+/** Non-interactive defaults; a registered local auth context can override them at spawn time. */
 export function baseSshOptions(socket: string, platform: NodeJS.Platform = process.platform): string[] {
 	const common = ["-o", "BatchMode=yes", "-o", "ConnectTimeout=10"];
 	if (!supportsMultiplexing(platform)) return common;

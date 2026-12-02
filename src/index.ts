@@ -53,8 +53,9 @@ import { buildEnvExports, shQuote, toRemotePath, tokenizeSshArgs } from "./utils
 import { setReconnectNotifier } from "./ssh/reconnect";
 import { closeMaster, remoteShell, runRemoteCommand, runSsh, setMasterRecycledNotifier, sshConnArgs, sshFailureMessage, supportsMultiplexing } from "./ssh/transport";
 import { resolveTarget } from "./ssh/target";
-import { disposeSshAuth } from "./ssh/auth";
-import { createPassphrasePrompt } from "./ssh/passphrase-ui";
+import { disposeSshAuth, usesPasswordAuth, type SshAuthOptions } from "./ssh/auth";
+import { createSshSettings } from "./settings";
+import { createHostKeyPrompt, createPassphrasePrompt } from "./ssh/passphrase-ui";
 import { sendProcessMessage } from "./notify";
 import { createRender } from "./render";
 import type { SshContext } from "./context";
@@ -85,6 +86,7 @@ export default function (pi: ExtensionAPI) {
 	pi.registerFlag("ssh", { description: "SSH remote, e.g. user@host[:/path], -i key user@host, optionally with --activate <cmd> / --env K=V", type: "string" });
 
 	const localCwd = process.cwd();
+	const settings = createSshSettings();
 	const { update: updateToolActivation, restore: restoreSshTools } = createToolActivation(pi);
 
 	// Background ssh_process notification poller (owns pollers + latestStartByName).
@@ -312,7 +314,7 @@ export default function (pi: ExtensionAPI) {
 		scheduleTunnelRestore(info.socket);
 	});
 
-	function parseConnectArg(arg: string): { remote: string; path?: string; sshOptions: string[]; activation: Activation; fresh: boolean; shellMode: ShellMode } {
+	function parseConnectArg(arg: string): { remote: string; path?: string; sshOptions: string[]; activation: Activation; fresh: boolean; shellMode: ShellMode; password: boolean } {
 		const tokens = tokenizeSshArgs(arg);
 		if (tokens[0] === "ssh") tokens.shift();
 		if (tokens.length === 0) throw new Error("Missing SSH destination");
@@ -322,11 +324,14 @@ export default function (pi: ExtensionAPI) {
 		// login session while keeping ControlMaster enabled for normal extension use.
 		let commandPrefix: string | undefined;
 		let fresh = false;
+		let password = false;
 		let shellMode: ShellMode = "auto";
 		const env: Record<string, string> = {};
 		const rest: string[] = [];
 		for (let i = 0; i < tokens.length; i++) {
 			const tk = tokens[i];
+			if (tk === "--password") { password = true; continue; }
+			if (tk.startsWith("--password=")) throw new Error("Use /ssh --password user@host and enter the password only in the local masked prompt.");
 			if (tk === "--fresh" || tk === "--hard" || tk === "--hard-reconnect") {
 				fresh = true;
 				continue;
@@ -381,9 +386,9 @@ export default function (pi: ExtensionAPI) {
 		}
 		const match = destination.match(/^(.+):(\/.*)$/);
 		if (!match) {
-			return { remote: destination, sshOptions, activation, fresh, shellMode };
+			return { remote: destination, sshOptions, activation, fresh, shellMode, password };
 		}
-		return { remote: match[1], path: match[2], sshOptions, activation, fresh, shellMode };
+		return { remote: match[1], path: match[2], sshOptions, activation, fresh, shellMode, password };
 	}
 
 	// --- connection profiles (~/.pi/ssh-profiles.json) ---
@@ -435,16 +440,29 @@ export default function (pi: ExtensionAPI) {
 		writeFileSync(profilesPath(), `${JSON.stringify(profiles, null, 2)}\n`);
 	}
 
+	function connectAuth(password: boolean, localUi?: ExtensionContext, signal?: AbortSignal): SshAuthOptions {
+		if (!password) {
+			const ctx = localUi ?? authUiContext;
+			return { prompt: createPassphrasePrompt(ctx), signal: signal ?? ctx?.signal };
+		}
+		const prompt = createPassphrasePrompt(localUi);
+		const confirmHost = createHostKeyPrompt(localUi);
+		if (!prompt || !confirmHost) throw new Error("SSH password login is available only from the local /ssh command in Pi's TUI.");
+		if (!settings.passwordLoginEnabled()) throw new Error("SSH password login is disabled. Open /ssh, press s for Settings, and turn on Password login.");
+		return { prompt, confirmHost, signal: signal ?? localUi?.signal };
+	}
+
 	async function connect(arg: string): Promise<SshTarget> {
 		const expanded = expandProfile(arg);
-		const { remote, path, sshOptions, activation, shellMode } = parseConnectArg(expanded);
-		const t = await resolveTarget(remote, path, sshOptions, activation, shellMode, { prompt: createPassphrasePrompt(authUiContext), signal: authUiContext?.signal });
+		const { remote, path, sshOptions, activation, shellMode, password } = parseConnectArg(expanded);
+		const t = await resolveTarget(remote, path, sshOptions, activation, shellMode, connectAuth(password));
 		annotateLocalSshConfig(t);
 		t.originArg = expanded.trim();
 		return t;
 	}
 
 	async function switchTarget(arg: string, options: {
+		localUi?: ExtensionContext;
 		signal?: AbortSignal;
 		fresh?: boolean;
 		heartbeatEnabled?: boolean;
@@ -453,6 +471,7 @@ export default function (pi: ExtensionAPI) {
 	} = {}): Promise<SshTarget> {
 		const expanded = expandProfile(arg);
 		const parsed = parseConnectArg(expanded);
+		const auth = connectAuth(parsed.password, options.localUi, options.signal);
 		const prev = target;
 		const fresh = !!(options.fresh || parsed.fresh);
 		if (fresh && prev) {
@@ -464,8 +483,8 @@ export default function (pi: ExtensionAPI) {
 		let next: SshTarget;
 		try {
 			next = await resolveTarget(parsed.remote, parsed.path, parsed.sshOptions, parsed.activation, parsed.shellMode, {
-				prompt: createPassphrasePrompt(authUiContext), signal: options.signal ?? authUiContext?.signal,
-				reuseFrom: prev?.remote === parsed.remote && JSON.stringify(prev.sshOptions) === JSON.stringify(parsed.sshOptions) ? prev.socket : undefined,
+				...auth,
+				reuseFrom: !parsed.password && prev?.remote === parsed.remote && JSON.stringify(prev.sshOptions) === JSON.stringify(parsed.sshOptions) ? prev.socket : undefined,
 			});
 			annotateLocalSshConfig(next);
 		} catch (e) {
@@ -593,6 +612,14 @@ export default function (pi: ExtensionAPI) {
 		connect,
 		switchTarget,
 		disconnect,
+		passwordLogin: {
+			enabled: settings.passwordLoginEnabled,
+			active: () => usesPasswordAuth(target?.socket),
+			setEnabled: async (enabled) => {
+				settings.setPasswordLogin(enabled);
+				if (!enabled && usesPasswordAuth(target?.socket)) await disconnect();
+			},
+		},
 		refreshStatus,
 		connectedText,
 		statusLabel,
