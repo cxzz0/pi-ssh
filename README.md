@@ -230,15 +230,17 @@ Account-password login is off by default. Open `/ssh` and press `s` for
 opens the same page directly. The choice takes effect immediately and is saved
 in `~/.pi/ssh-settings.json`; the file stores the switch, not the password.
 
-To connect, return to the dashboard, press `n`, and choose **connect with a
-password…**. Enter the destination in the prefilled command, for example
-`/ssh --password user@192.0.2.10`.
+With the switch on, enter `/ssh user@192.0.2.10` as usual. For a direct
+connection, Pi tries keys first and opens the masked password prompt if keys
+are not accepted and the server offers password authentication. To skip keys,
+use `/ssh --password user@192.0.2.10` or choose **connect with a password…**
+from the dashboard's `n` menu.
 
 On a first connection, compare the displayed host-key fingerprint with a trusted
 source. Press `y` only if it matches; a changed host key is rejected. Enter the
-account password in the masked prompt, not in the command or in chat. Ordinary
-`/ssh user@host` still uses keys, even with the switch on. `ssh_connect`, the
-startup `--ssh` flag, and headless/RPC sessions cannot start a password connection.
+account password in the masked prompt, not in the command or in chat.
+`ssh_connect`, the startup `--ssh` flag, and headless/RPC sessions cannot
+start a password connection.
 This mode is for direct connections using SSH password authentication, not jump
 hosts, keyboard-interactive authentication, or MFA.
 

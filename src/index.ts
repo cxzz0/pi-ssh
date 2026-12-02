@@ -452,6 +452,24 @@ export default function (pi: ExtensionAPI) {
 		return { prompt, confirmHost, signal: signal ?? localUi?.signal };
 	}
 
+	async function switchAuth(parsed: ReturnType<typeof parseConnectArg>, localUi?: ExtensionContext, signal?: AbortSignal): Promise<SshAuthOptions> {
+		const auth = connectAuth(parsed.password, localUi, signal);
+		const confirmHost = createHostKeyPrompt(localUi);
+		if (parsed.password || !confirmHost || !auth.prompt) return auth;
+		try { if (!settings.passwordLoginEnabled()) return auth; }
+		catch { return auth; } // Invalid settings never opt a connection into password auth.
+
+		// Only opt direct connections in. Check effective config (including aliases
+		// and -J) before selecting a policy that deliberately disables proxies.
+		const config = await runSsh(["-G", ...parsed.sshOptions, "--", parsed.remote], { timeout: 5, signal: auth.signal }).catch(() => undefined);
+		if (config?.code !== 0 || config.signal || config.timedOut) return auth;
+		const proxied = config.stdout.toString().split(/\r?\n/).some((line) => {
+			const value = /^(?:proxyjump|proxycommand)\s+(.+)$/i.exec(line)?.[1];
+			return value !== undefined && value.trim().toLowerCase() !== "none";
+		});
+		return proxied ? auth : { ...auth, confirmHost, preferKey: true };
+	}
+
 	async function connect(arg: string): Promise<SshTarget> {
 		const expanded = expandProfile(arg);
 		const { remote, path, sshOptions, activation, shellMode, password } = parseConnectArg(expanded);
@@ -471,7 +489,7 @@ export default function (pi: ExtensionAPI) {
 	} = {}): Promise<SshTarget> {
 		const expanded = expandProfile(arg);
 		const parsed = parseConnectArg(expanded);
-		const auth = connectAuth(parsed.password, options.localUi, options.signal);
+		const auth = await switchAuth(parsed, options.localUi, options.signal);
 		const prev = target;
 		const fresh = !!(options.fresh || parsed.fresh);
 		if (fresh && prev) {

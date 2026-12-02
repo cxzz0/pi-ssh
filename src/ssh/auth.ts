@@ -9,6 +9,7 @@ import { join } from "node:path";
 import { resolveSshExecutable } from "./client";
 
 type AuthMode = "key" | "password";
+type AuthPolicy = AuthMode | "prefer-key";
 export interface PassphraseRequest {
 	remote: string;
 	prompt: string;
@@ -27,6 +28,7 @@ export type HostKeyPrompt = (request: HostKeyRequest) => Promise<boolean>;
 export interface SshAuthOptions {
 	prompt?: PassphrasePrompt;
 	confirmHost?: HostKeyPrompt;
+	preferKey?: boolean;
 	signal?: AbortSignal;
 	reuseFrom?: string;
 }
@@ -80,7 +82,8 @@ class AuthSession {
 	readonly invocations = new Map<string, Invocation>();
 	readonly clients = new Set<Socket>();
 	private queue: Promise<void> = Promise.resolve();
-	readonly mode: AuthMode;
+	private readonly policy: AuthPolicy;
+	private passwordUsed = false;
 	private sealed = false;
 	private cancelled = false;
 	private failure: string;
@@ -93,12 +96,21 @@ class AuthSession {
 	private token = randomBytes(32).toString("hex");
 	private abortListener?: () => void;
 
-	constructor(readonly remote: string, private prompt?: PassphrasePrompt, private signal?: AbortSignal, private confirmHost?: HostKeyPrompt) {
-		this.mode = confirmHost ? "password" : "key";
+	constructor(readonly remote: string, private prompt?: PassphrasePrompt, private signal?: AbortSignal, private confirmHost?: HostKeyPrompt, preferKey?: boolean) {
+		this.policy = !confirmHost ? "key" : preferKey ? "prefer-key" : "password";
 		this.failure = this.mode === "password" ? "SSH password login cancelled." : "SSH private-key unlock cancelled.";
 		this.abortListener = () => { this.cancelled = true; this.controller.abort(); };
 		signal?.addEventListener("abort", this.abortListener, { once: true });
 		if (signal?.aborted) this.abortListener();
+	}
+
+	get mode(): AuthMode {
+		return this.policy === "password" || this.passwordUsed ? "password" : "key";
+	}
+
+	private get activePolicy(): AuthPolicy {
+		// Independent SSH sessions must reuse the method that actually worked.
+		return this.sealed || this.passwordUsed ? this.mode : this.policy;
 	}
 
 	get canSupplyPassword(): boolean {
@@ -106,15 +118,18 @@ class AuthSession {
 	}
 
 	get windowsHostKeyRelay(): boolean {
-		return this.mode === "password" && !this.sealed && process.platform === "win32";
+		return !!this.confirmHost && !this.sealed && process.platform === "win32";
 	}
 
 	get args(): string[] {
-		if (this.mode === "key") return ["-o", "BatchMode=no", "-o", "PasswordAuthentication=no", "-o", "KbdInteractiveAuthentication=no", "-o", "PreferredAuthentications=publickey"];
+		if (this.policy === "key") return ["-o", "BatchMode=no", "-o", "PasswordAuthentication=no", "-o", "KbdInteractiveAuthentication=no", "-o", "PreferredAuthentications=publickey"];
+		const policy = this.activePolicy;
+		const preferred = policy === "prefer-key" ? "publickey,password" : policy === "key" ? "publickey" : "password";
 		return [
-			"-o", `BatchMode=${this.canSupplyPassword ? "no" : "yes"}`,
-			"-o", "PasswordAuthentication=yes", "-o", "PubkeyAuthentication=no", "-o", "KbdInteractiveAuthentication=no",
-			"-o", "PreferredAuthentications=password", "-o", "NumberOfPasswordPrompts=3",
+			"-o", `BatchMode=${policy === "key" || this.canSupplyPassword ? "no" : "yes"}`,
+			"-o", `PasswordAuthentication=${policy === "key" ? "no" : "yes"}`, "-o", "KbdInteractiveAuthentication=no",
+			...(policy === "password" ? ["-o", "PubkeyAuthentication=no"] : []),
+			"-o", `PreferredAuthentications=${preferred}`, "-o", "NumberOfPasswordPrompts=3",
 			"-o", `StrictHostKeyChecking=${this.sealed ? "yes" : "ask"}`,
 			"-o", "FingerprintHash=sha256", "-o", "UpdateHostKeys=no", "-o", "VerifyHostKeyDNS=no",
 			...(this.windowsHostKeyRelay ? ["-o", "LogLevel=DEBUG1"] : []),
@@ -173,13 +188,16 @@ class AuthSession {
 				client.end('{}\n'); return;
 			}
 			const { invocation, prompt, hint } = request as { invocation: string; prompt: string; hint: string };
-			const hostQuestion = this.mode === "password" && (!hint || hint === "confirm") && prompt.startsWith("The authenticity of host ");
-			const secret = !hint && (this.mode === "key" ? isKeyPassphrasePrompt(prompt) : isPasswordPrompt(prompt));
-			if (!hostQuestion && !secret) { client.end('{}\n'); return; }
+			const hostQuestion = !!this.confirmHost && (!hint || hint === "confirm") && prompt.startsWith("The authenticity of host ");
+			const policy = this.activePolicy;
+			const mode = hint ? undefined
+				: policy !== "password" && isKeyPassphrasePrompt(prompt) ? "key"
+				: policy !== "key" && isPasswordPrompt(prompt) ? "password" : undefined;
+			if (!hostQuestion && !mode) { client.end('{}\n'); return; }
 			// Serialize prompts, including overlapping tool/heartbeat requests.
 			this.queue = this.queue.then(async () => {
 				if (client.destroyed) return;
-				const value = hostQuestion ? await this.answerHostKey(invocation, prompt) : await this.answer(invocation, prompt);
+				const value = mode ? await this.answer(invocation, prompt, mode) : await this.answerHostKey(invocation, prompt);
 				if (!client.destroyed) client.end(JSON.stringify(value === undefined ? {} : { value }) + "\n");
 			}).catch(() => { if (!client.destroyed) client.end('{}\n'); });
 		});
@@ -190,9 +208,9 @@ class AuthSession {
 		this.cache.delete(prompt);
 	}
 
-	private failAfterRetries(): void {
+	private failAfterRetries(mode: AuthMode): void {
 		this.cancelled = true;
-		this.failure = this.mode === "password" ? "SSH password login failed after 3 attempts." : "SSH private-key unlock failed after 3 attempts.";
+		this.failure = mode === "password" ? "SSH password login failed after 3 attempts." : "SSH private-key unlock failed after 3 attempts.";
 	}
 
 	private async answerHostKey(invocation: string, question: string): Promise<string | undefined> {
@@ -220,7 +238,7 @@ class AuthSession {
 		this.failure = "SSH host key was not confirmed; no password was sent.";
 	}
 
-	private async answer(invocation: string, prompt: string): Promise<string | undefined> {
+	private async answer(invocation: string, prompt: string, mode: AuthMode): Promise<string | undefined> {
 		const request = this.invocations.get(invocation);
 		if (!request || this.disposed || this.cancelled) return undefined;
 		const { used } = request;
@@ -231,15 +249,23 @@ class AuthSession {
 		if (cached) return cached.toString();
 		if (!this.prompt) return undefined; // Background operations never open dialogs.
 		const attempts = this.attempts.get(prompt) ?? 0;
-		if (attempts >= 3) { this.failAfterRetries(); return undefined; }
+		if (attempts >= 3) {
+			if (mode !== "key" || this.activePolicy !== "prefer-key") this.failAfterRetries(mode);
+			return undefined;
+		}
 		this.attempts.set(prompt, attempts + 1);
 		let value: string | undefined;
 		request.onPrompt?.(true);
-		try { value = await this.prompt({ remote: this.remote, prompt, retry: retry || attempts > 0, signal: this.controller.signal, mode: this.mode }); }
+		try { value = await this.prompt({ remote: this.remote, prompt, retry: retry || attempts > 0, signal: this.controller.signal, mode }); }
 		catch { value = undefined; }
 		finally { request.onPrompt?.(false); }
-		if (value === undefined || this.controller.signal.aborted) { this.cancelled = true; return undefined; }
+		if (value === undefined || this.controller.signal.aborted) {
+			this.cancelled = true;
+			this.failure = mode === "password" ? "SSH password login cancelled." : "SSH private-key unlock cancelled.";
+			return undefined;
+		}
 		if (!this.invocations.has(invocation) || /[\r\n\0]/.test(value)) return undefined;
+		if (mode === "password") this.passwordUsed = true;
 		this.cache.set(prompt, Buffer.from(value));
 		return value;
 	}
@@ -248,7 +274,9 @@ class AuthSession {
 		this.sealed = true;
 		this.prompt = undefined;
 		this.confirmHost = undefined;
-		if (this.mode === "password" && !this.canSupplyPassword) for (const key of this.cache.keys()) this.forget(key);
+		for (const prompt of this.cache.keys()) {
+			if (this.mode === "password" ? !this.canSupplyPassword || !isPasswordPrompt(prompt) : isPasswordPrompt(prompt)) this.forget(prompt);
+		}
 		this.attempts.clear();
 		if (this.abortListener) this.signal?.removeEventListener("abort", this.abortListener);
 		this.signal = undefined;
@@ -283,7 +311,8 @@ class AuthSession {
 				request.finishHostKey?.();
 				if (!success && this.prompt) for (const prompt of request.used) {
 					this.forget(prompt);
-					if (!this.cancelled && (this.attempts.get(prompt) ?? 0) >= 3) this.failAfterRetries();
+					const mode = isPasswordPrompt(prompt) ? "password" : "key";
+					if (!this.cancelled && mode === this.mode && (this.attempts.get(prompt) ?? 0) >= 3) this.failAfterRetries(mode);
 				}
 			},
 		};
@@ -313,10 +342,10 @@ interface PreparedAuth {
 const sessions = new Map<string, AuthSession>();
 export async function createSshAuth(id: string, remote: string, opts: SshAuthOptions = {}): Promise<void> {
 	const source = opts.reuseFrom ? sessions.get(opts.reuseFrom) : undefined;
-	const previous = !opts.confirmHost && source?.mode === "key" ? source : undefined;
+	const previous = (!opts.confirmHost || opts.preferKey) && source?.mode === "key" ? source : undefined;
 	if (opts.confirmHost && !opts.prompt) throw new Error("SSH password login requires a local masked input.");
 	if (!opts.prompt && !previous) return;
-	const session = new AuthSession(remote, opts.prompt, opts.signal, opts.confirmHost);
+	const session = new AuthSession(remote, opts.prompt, opts.signal, opts.confirmHost, opts.preferKey);
 	if (previous) for (const [prompt, value] of previous.cache) session.cache.set(prompt, Buffer.from(value));
 	try { await session.start(); sessions.set(id, session); }
 	catch (e) { await session.dispose(); throw e; }

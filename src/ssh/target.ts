@@ -7,7 +7,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { Activation, ShellKind, ShellMode, SshTarget } from "../types";
 import { shQuote } from "../utils";
-import { createSshAuth, disposeSshAuth, sealSshAuth, type SshAuthOptions } from "./auth";
+import { createSshAuth, disposeSshAuth, sealSshAuth, usesPasswordAuth, type SshAuthOptions } from "./auth";
 import { baseSshOptions, closeMaster, formatSshFailure, probePython, runSsh, wrapForShell } from "./transport";
 
 export async function resolveTarget(remote: string, path?: string, sshOptions: string[] = [], activation?: Activation, shellMode: ShellMode = "auto", auth: SshAuthOptions = {}): Promise<SshTarget> {
@@ -70,7 +70,7 @@ export async function sshExecRaw(socket: string, remote: string, sshOptions: str
 		wrapForShell("bash", true, command),
 	], { authId: socket });
 	if (r.code !== 0) {
-		throw new Error(formatSshFailure(r));
+		throw new Error(formatSshFailure(r, undefined, usesPasswordAuth(socket)));
 	}
 	return r.stdout;
 }

@@ -5,7 +5,7 @@
 import { unlink } from "node:fs/promises";
 import type { RunOptions, RunResult, ShellKind, SshTarget } from "../types";
 import { shQuote } from "../utils";
-import { assertSshAuthActive, spawnSsh, sshAuthSignal, usesWindowsHostKeyRelay } from "./auth";
+import { assertSshAuthActive, spawnSsh, sshAuthSignal, usesPasswordAuth, usesWindowsHostKeyRelay } from "./auth";
 import {
 	abortableSleep,
 	backoffDelay,
@@ -133,10 +133,19 @@ export function sshFailureMessage(r: RunResult): string {
 	return `SSH failed (${r.code ?? "unknown"})`;
 }
 
-export function formatSshFailure(r: RunResult, platform: NodeJS.Platform = process.platform): string {
+export function formatSshFailure(r: RunResult, platform: NodeJS.Platform = process.platform, passwordLogin = false): string {
 	const detail = r.stderr.toString().trim() || r.stdout.toString().trim();
 	let message = `${sshFailureMessage(r)}${detail ? `: ${detail}` : ""}`;
-	if (r.code === 255 && !r.timedOut && !r.signal && /Permission denied\s*\([^)]*publickey[^)]*\)/i.test(detail)) {
+	if (r.code !== 255 || r.timedOut || r.signal) return message;
+	const advertised = /Permission denied\s*\(([a-z0-9@._, \t-]+)\)\.?[ \t]*\r?$/im.exec(detail)?.[1];
+	const methods = advertised?.toLowerCase().split(",").map((method) => method.trim());
+	if (passwordLogin && methods) {
+		message += methods.includes("password")
+			? "\nPassword authentication failed. Use the remote account password in the local Pi prompt, not a private-key passphrase."
+			: "\nThe server did not offer SSH password authentication.";
+	} else if (methods?.includes("password")) {
+		message += "\nThe server offers password authentication. Use /ssh --password user@host in the local Pi TUI to skip keys (Password login must be enabled in /ssh settings).";
+	} else if (methods?.includes("publickey")) {
 		message += "\nKey authentication failed. In interactive Pi, reconnect with /ssh to unlock an encrypted private key in the local masked prompt. In headless/RPC mode, preload the key in the selected client's ssh-agent. Never put a passphrase in chat or tool arguments.";
 		if (platform === "win32") message += " Windows OpenSSH, Git SSH and WSL can use separate agents.";
 	}
@@ -199,7 +208,7 @@ export async function runRemoteCommand(t: SshTarget, command: string, opts?: Run
 export async function sshExec(t: SshTarget, command: string): Promise<Buffer> {
 	const r = await runRemoteCommand(t, command);
 	if (r.code !== 0) {
-		throw new Error(formatSshFailure(r));
+		throw new Error(formatSshFailure(r, undefined, usesPasswordAuth(t.socket)));
 	}
 	return r.stdout;
 }

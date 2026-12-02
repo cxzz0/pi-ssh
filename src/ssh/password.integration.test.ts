@@ -1,11 +1,13 @@
 import assert from "node:assert/strict";
+import { execFileSync } from "node:child_process";
 import { createHash, generateKeyPairSync } from "node:crypto";
 import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 import { test, type TestContext } from "node:test";
 import ssh2, { type Connection } from "ssh2";
 import extension from "../index";
+import { resolveSshExecutable } from "./client";
 
 const password = 'synthetic secret & % ^ " \' 密码 \\ end';
 
@@ -90,7 +92,7 @@ function extensionFixture(t: TestContext, home: string, mode = "tui", input: (me
 	};
 }
 
-async function sshServer(t: TestContext, port = 0) {
+async function sshServer(t: TestContext, port = 0, authorized?: ssh2.ParsedKey) {
 	const { privateKey } = generateKeyPairSync("rsa", { modulusLength: 2048, privateKeyEncoding: { type: "pkcs1", format: "pem" } });
 	const parsedKey = ssh2.utils.parseKey(privateKey);
 	assert.ok(!(parsedKey instanceof Error) && !Array.isArray(parsedKey));
@@ -108,8 +110,13 @@ async function sshServer(t: TestContext, port = 0) {
 			if (auth.method === "password" && auth.username === "fixture" && auth.password === password && !interactiveOnly) {
 				accepted++;
 				auth.accept();
+			} else if (authorized && auth.method === "publickey" && auth.username === "fixture" && auth.key.data.equals(authorized.getPublicSSH())
+				&& (!auth.signature || (auth.blob && authorized.verify(auth.blob, auth.signature, auth.hashAlgo) === true))) {
+				auth.accept();
 			} else {
-				auth.reject(interactiveOnly ? ["keyboard-interactive"] : ["password"]);
+				// Reproduce sshd's real advertised method list; ssh2's type union omits GSSAPI.
+				const mixed = ["publickey", "gssapi-keyex", "gssapi-with-mic", "password"] as Parameters<typeof auth.reject>[0];
+				auth.reject(interactiveOnly ? ["keyboard-interactive"] : mixed);
 			}
 		});
 		client.on("session", (accept) => {
@@ -201,12 +208,12 @@ test("enabled password mode can only start in the local /ssh TUI", async (t) => 
 	assert.deepEqual(rpc.prompts, []);
 });
 
-test("OpenSSH password login verifies the host first and reuses the connection without more prompts", { timeout: 45_000 }, async (t) => {
+test("plain /ssh falls back to password on a mixed-method server; it verifies the host and reuses the connection", { timeout: 45_000 }, async (t) => {
 	const root = await tempHome(t);
 	const config = join(root, "ssh config");
 	const knownHosts = join(root, "known_hosts");
 	const paths = (p: string) => p.replaceAll("\\", "/");
-	await writeFile(config, `Host *\n  GlobalKnownHostsFile none\n  UserKnownHostsFile "${paths(knownHosts)}"\n`);
+	await writeFile(config, `Host *\n  GlobalKnownHostsFile none\n  UserKnownHostsFile "${paths(knownHosts)}"\n  IdentityAgent none\n  IdentityFile none\n`);
 	const server = await sshServer(t);
 	// A caller's permissive SSH setting must not override password mode's host check.
 	const destination = `-F "${paths(config)}" -o StrictHostKeyChecking=no -p ${server.port} fixture@127.0.0.1`;
@@ -238,7 +245,7 @@ test("OpenSSH password login verifies the host first and reuses the connection w
 	assert.equal(pi.prompts.length, 1);
 
 	permitHost = true;
-	await pi.command(`--password ${destination}`);
+	await pi.command(destination);
 	assert.match(pi.notices.at(-1)!, /SSH connected:/);
 	assert.ok(masked);
 	assert.match(await readFile(knownHosts, "utf8"), /ssh-rsa/);
@@ -269,12 +276,21 @@ test("OpenSSH password login verifies the host first and reuses the connection w
 	await settingsView.closed;
 	await pi.command(`--password ${destination}`);
 	assert.match(pi.notices.at(-1)!, /password login is disabled/);
-	await enableInDashboard(pi);
-
 	const passwordAttempts = server.methods.filter((method) => method === "password").length;
 	await pi.command(destination);
+	assert.match(pi.notices.at(-1)!, /Permission denied \(publickey,gssapi-keyex,gssapi-with-mic,password\)\./);
+	assert.match(pi.notices.at(-1)!, /server offers password authentication/);
+	assert.doesNotMatch(pi.notices.at(-1)!, /Key authentication failed/);
+	assert.equal(pi.prompts.length, 4);
+	await enableInDashboard(pi);
+	await assert.rejects(pi.call("ssh_connect", { target: destination }), /server offers password authentication/);
+	assert.equal(server.methods.filter((method) => method === "password").length, passwordAttempts, "neither switch off nor agent connect attempts a password");
+	assert.equal(pi.prompts.length, 4);
+
+	const beforeProxiedConnect = server.methods.length;
+	await pi.command(`-o ProxyCommand=pi-ssh-test-nonexistent-proxy ${destination}`);
 	assert.doesNotMatch(pi.notices.at(-1)!, /SSH connected:/);
-	assert.equal(server.methods.filter((method) => method === "password").length, passwordAttempts, "ordinary /ssh uses keys even when the feature is enabled");
+	assert.equal(server.methods.length, beforeProxiedConnect, "automatic fallback must not bypass a configured proxy");
 	assert.equal(pi.prompts.length, 4);
 
 	cancelPassword = true;
@@ -290,8 +306,44 @@ test("OpenSSH password login verifies the host first and reuses the connection w
 
 	await server.stop();
 	const replacement = await sshServer(t, server.port);
-	await pi.command(`--password ${destination}`);
+	await pi.command(destination);
 	assert.doesNotMatch(pi.notices.at(-1)!, /SSH connected:/);
 	assert.equal(pi.prompts.length, 5, "a changed host key must be rejected, not offered for confirmation");
 	assert.deepEqual(replacement.methods, []);
+});
+
+test("plain /ssh still prefers an accepted key with Password login enabled", { timeout: 25_000 }, async (t) => {
+	const root = await tempHome(t);
+	const config = join(root, "ssh config");
+	const keyPath = join(root, "test private key");
+	const knownHosts = join(root, "known_hosts");
+	const paths = (p: string) => p.replaceAll("\\", "/");
+	const keygen = process.platform === "win32" ? join(dirname(resolveSshExecutable()), "ssh-keygen.exe") : "ssh-keygen";
+	execFileSync(keygen, ["-q", "-t", "ed25519", "-N", "", "-f", keyPath]);
+	const parsed = ssh2.utils.parseKey(await readFile(`${keyPath}.pub`));
+	assert.ok(!(parsed instanceof Error) && !Array.isArray(parsed));
+	await writeFile(config, `Host *\n  GlobalKnownHostsFile none\n  UserKnownHostsFile "${paths(knownHosts)}"\n  IdentitiesOnly yes\n`);
+	const server = await sshServer(t, 0, parsed);
+	const destination = `-F "${paths(config)}" -i "${paths(keyPath)}" -p ${server.port} fixture@127.0.0.1`;
+	const pi = extensionFixture(t, root, "tui", (message, component) => {
+		if (message.startsWith("Verify")) component.handleInput("y");
+		else component.handleInput("\x1b");
+	});
+	await pi.start();
+	await enableInDashboard(pi);
+	await pi.command(destination);
+	assert.match(pi.notices.at(-1)!, /SSH connected:/, `SSH auth methods: ${server.methods.join(", ")}`);
+	assert.equal(pi.prompts.length, 1, "only host verification is needed when the key works");
+	assert.ok(server.methods.includes("publickey"));
+	assert.ok(!server.methods.includes("password"));
+
+	const settings = pi.openDashboard("settings");
+	settings.press("\r");
+	await settings.waitFor(/Password login: Off/);
+	settings.press("\x1b");
+	assert.match(settings.text(), /● connected/);
+	settings.press("q");
+	await settings.closed;
+	assert.match(JSON.stringify(await pi.call("ssh_bash", { command: "echo password-works" })), /password-works/);
+	await pi.command("off");
 });

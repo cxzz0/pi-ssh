@@ -29,7 +29,7 @@ test("SSH resolver falls back to PATH without Windows OpenSSH and leaves Unix un
 
 const failure = (patch: Partial<RunResult> = {}): RunResult => ({
 	code: 255, signal: null, timedOut: false, stdout: Buffer.alloc(0),
-	stderr: Buffer.from("user@host: Permission denied (publickey,password)."), ...patch,
+	stderr: Buffer.from("user@host: Permission denied (publickey)."), ...patch,
 });
 
 test("authentication failures explain local key unlock and headless agent fallback", () => {
@@ -40,6 +40,15 @@ test("authentication failures explain local key unlock and headless agent fallba
 	assert.match(message, /Never put a passphrase in chat or tool arguments/);
 	assert.match(message, /Windows OpenSSH, Git SSH and WSL/);
 	assert.doesNotMatch(formatSshFailure(failure(), "linux"), /Windows/);
+});
+
+test("mixed method errors give password guidance; a password attempt never suggests unlocking a key", () => {
+	const mixed = failure({ stderr: Buffer.from("user@host: Permission denied\n (publickey,gssapi-keyex,gssapi-with-mic,password).") });
+	assert.match(formatSshFailure(mixed), /server offers password authentication/);
+	assert.doesNotMatch(formatSshFailure(mixed), /Key authentication failed/);
+	assert.match(formatSshFailure(mixed, "win32", true), /Password authentication failed/);
+	assert.doesNotMatch(formatSshFailure(mixed, "win32", true), /ssh-agent/);
+	assert.match(formatSshFailure(failure(), "win32", true), /server did not offer SSH password authentication/);
 });
 
 test("unrelated, timed-out and signaled failures do not suggest loading keys", () => {

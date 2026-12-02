@@ -2,7 +2,7 @@ import type { ChildProcess } from "node:child_process";
 import { createConnection, createServer } from "node:net";
 import type { SshTarget } from "../types";
 import { baseSshOptions, formatSshFailure } from "./transport";
-import { spawnSsh } from "./auth";
+import { spawnSsh, usesPasswordAuth } from "./auth";
 
 export function forwardArgs(t: SshTarget, spec: string): string[] {
 	return [...t.sshOptions, ...baseSshOptions(t.socket, "win32"), "-N", "-o", "ExitOnForwardFailure=yes", "-L", `127.0.0.1:${spec}`, "--", t.remote];
@@ -20,7 +20,7 @@ export async function startForward(t: SshTarget, spec: string, onExit: () => voi
 	let failure: Error | undefined;
 	child.stderr!.on("data", (data) => { stderr = (stderr + data.toString()).slice(-4096); });
 	child.on("error", (error) => { failure = error; });
-	child.on("close", (code, signal) => { failure ??= new Error(formatSshFailure({ code, signal, stderr: Buffer.from(stderr), stdout: Buffer.alloc(0), timedOut: false })); onExit(); });
+	child.on("close", (code, signal) => { failure ??= new Error(formatSshFailure({ code, signal, stderr: Buffer.from(stderr), stdout: Buffer.alloc(0), timedOut: false }, undefined, usesPasswordAuth(t.socket))); onExit(); });
 	const deadline = Date.now() + 10_000;
 	try {
 		while (Date.now() < deadline) {

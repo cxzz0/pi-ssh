@@ -214,8 +214,8 @@ Manage:
 			const out = [
 				this.rule(width, "SSH \u203a Settings"),
 				`  Password login: ${status}`,
-				"  Allows explicit password connections in this TUI.",
-				"  Regular connections still use keys.",
+				"  Manual direct connections try keys first.",
+				"  When on, they can prompt for a password instead.",
 			];
 			if (this.confirmPasswordOff) {
 				out.push("", T.fg("warning", "  Turning this off disconnects the password session."));
@@ -384,7 +384,7 @@ Manage:
 			} catch {
 				/* corrupt profiles file: offer manual connect only */
 			}
-			const items: SelectItem[] = [{ value: "__new__", label: "connect with a key\u2026", description: "prefill /ssh in the editor" }];
+			const items: SelectItem[] = [{ value: "__new__", label: "new connection\u2026", description: "prefill /ssh in the editor" }];
 			try {
 				if (passwordLogin.enabled()) items.push({ value: "__password__", label: "connect with a password\u2026", description: "prefill /ssh --password in the editor" });
 			} catch { /* Settings reports the error; leave password login unavailable. */ }
