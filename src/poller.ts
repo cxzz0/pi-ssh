@@ -13,6 +13,8 @@ import { formatDuration, shQuote } from "./utils";
 import { runRemoteCommand } from "./ssh/transport";
 import { processRoot } from "./process-queries";
 import { emitBgLifecycle, sendProcessMessage, type BgLifecycleStatus } from "./notify";
+import { buildStatusCommand, matchesLocation, parseProcessStatus, type JobLocation } from "./process-status";
+import { killPending } from "./process-kill";
 
 const POLL_INTERVAL_MS = 3000;
 
@@ -26,6 +28,14 @@ export interface NotifyConfig {
 	alertOnFailure?: boolean;
 	alertOnKill?: boolean;
 	watches?: WatchSpec[];
+}
+
+export function effectiveAlerts(overrides: NotifyConfig, saved: NotifyConfig = {}) {
+	return {
+		alertOnSuccess: overrides.alertOnSuccess ?? saved.alertOnSuccess ?? true,
+		alertOnFailure: overrides.alertOnFailure ?? saved.alertOnFailure ?? true,
+		alertOnKill: overrides.alertOnKill ?? saved.alertOnKill ?? true,
+	};
 }
 
 export interface StartPollerArgs {
@@ -42,7 +52,7 @@ export interface StartPollerArgs {
 
 export interface PollerManager {
 	startPoller(args: StartPollerArgs): void;
-	stopPoller(procId: string): void;
+	stopPoller(procId: string, location?: JobLocation): void;
 	stopAll(): void;
 	has(procId: string): boolean;
 	/** Repoint every live poller at a new connection (same host+cwd reconnect). */
@@ -52,7 +62,7 @@ export interface PollerManager {
 	rehydrate(t: SshTarget): Promise<void>;
 }
 
-export function createPollerManager(pi: ExtensionAPI): PollerManager {
+export function createPollerManager(pi: ExtensionAPI, intervalMs = POLL_INTERVAL_MS): PollerManager {
 	const pollers = new Map<string, PollerState>();
 	// Most-recent start per job name. Lets a late completion notification flag that a
 	// newer run of the same name was started after it, so the agent can tell stale
@@ -75,16 +85,13 @@ export function createPollerManager(pi: ExtensionAPI): PollerManager {
 		for (const id of [...pollers.keys()]) stopPoller(id);
 	}
 
-	function statusCmd(dir: string): string {
-		return `d=${shQuote(dir)}; if [ ! -d "$d" ]; then printf 'gone\\t\\n'; else pid=$(cat "$d/pid" 2>/dev/null || true); if [ -n "$pid" ] && kill -0 "$pid" 2>/dev/null; then printf 'running\\t\\n'; else code=$(cat "$d/exit_code" 2>/dev/null || true); printf 'done\\t%s\\n' "$code"; fi; fi`;
-	}
+	const current = (p: PollerState) => pollers.get(p.procId) === p;
+	const canDeliver = (p: PollerState) => current(p) && !killPending(p.target, p.dir);
 
-	async function fireCompletion(p: PollerState, codeStr: string): Promise<void> {
-		const code = codeStr === "" ? null : Number.parseInt(codeStr, 10);
+	async function fireCompletion(p: PollerState, code: number | null): Promise<boolean> {
 		let outcome: "success" | "failure" | "killed";
 		if (code === 0) outcome = "success";
-		else if (code === null) outcome = "killed"; // exit_code absent => SIGKILL (EXIT trap never ran)
-		else if (code >= 128) outcome = "killed"; // 128 + signal
+		else if (code === null || code >= 128) outcome = "killed"; // preference bucket, not a proven signal
 		else outcome = "failure";
 		// Mark completion handled so a later reconnect/rehydrate never re-notifies for
 		// this job — but ONLY after a wanted alert was actually emitted (or when no
@@ -93,66 +100,61 @@ export function createPollerManager(pi: ExtensionAPI): PollerManager {
 		const want = outcome === "success" ? p.alertOnSuccess : outcome === "killed" ? p.alertOnKill : p.alertOnFailure;
 		if (!want) {
 			await runRemoteCommand(p.target, `touch -- ${shQuote(`${p.dir}/notified`)}`, { timeout: 20, login: false }).catch(() => {});
-			return;
+			return current(p);
 		}
 		const tailCmd = `d=${shQuote(p.dir)}; echo '--- stdout (tail) ---'; tail -n 15 "$d/stdout.log" 2>/dev/null; echo '--- stderr (tail) ---'; tail -n 15 "$d/stderr.log" 2>/dev/null`;
 		const tr = await runRemoteCommand(p.target, tailCmd, { timeout: 20, login: false }).catch(() => null);
+		if (!canDeliver(p)) return false;
 		const tail = tr && tr.code === 0 ? tr.stdout.toString().trimEnd() : "";
 		const emoji = outcome === "success" ? "✅" : outcome === "killed" ? "⛔" : "❌";
+		const label = outcome !== "killed" ? outcome : code === null ? "ended without a recorded exit code" : "ended with a signal-like status";
 		const codeLabel = code === null ? "" : ` (exit ${code})`;
 		const latest = latestStartByName.get(p.name);
 		const superseded = latest !== undefined && latest !== p.procId;
 		const supersedeLabel = superseded ? " [superseded: a newer run of this name was started after it]" : "";
 		const ageLabel = p.startedAt ? ` after ${formatDuration(Date.now() - p.startedAt)}` : "";
 		try {
-			emit(`${emoji} ssh_process "${p.name}" (${p.procId})${supersedeLabel} ${outcome}${codeLabel}${ageLabel}.${tail ? `\n${tail}` : ""}`, {
+			emit(`${emoji} ssh_process "${p.name}" (${p.procId})${supersedeLabel} ${label}${codeLabel}${ageLabel}.${tail ? `\n${tail}` : ""}`, {
 				kind: "completion",
-			procId: p.procId,
-			name: p.name,
-			outcome,
-			code,
-			superseded,
+				procId: p.procId,
+				name: p.name,
+				outcome,
+				code,
+				superseded,
 			});
 		} catch {
 			// Delivery failed (e.g. session torn down mid-emit): leave `notified`
 			// untouched so a later rehydrate re-arms, and let the next tick retry.
 			// tick() swallows this; the poller survives.
-			p.finished = false;
-			return;
+			return false;
 		}
+		if (!current(p)) return false;
 		await runRemoteCommand(p.target, `touch -- ${shQuote(`${p.dir}/notified`)}`, { timeout: 20, login: false }).catch(() => {});
+		return current(p);
 	}
 
 	async function tick(p: PollerState): Promise<void> {
-		if (p.busy || p.finished) return;
+		if (p.busy || !canDeliver(p)) return;
 		p.busy = true;
 		try {
-			const r = await runRemoteCommand(p.target, statusCmd(p.dir), { timeout: 20, login: false });
-			if (r.code !== 0) return; // transient (e.g. stale socket post-wake); retry next tick
-			// login:false avoids profile banners, but defensively take the last
-			// non-empty line rather than the first.
-			const out = r.stdout.toString().trim();
-			if (!out) return;
-			const [status, code = ""] = out.split("\n").pop()!.split("\t");
-			if (status === "gone") {
+			const r = await runRemoteCommand(p.target, buildStatusCommand(p.dir), { timeout: 20, login: false });
+			if (!canDeliver(p) || r.code !== 0) return;
+			const snapshot = parseProcessStatus(r.stdout.toString());
+			if (!snapshot || snapshot.status === "running") return;
+			if (snapshot.status === "gone" || snapshot.status === "cancelled") {
 				// dir removed (e.g. ssh_process clear / manual rm): orphaned poller,
 				// stop silently without a spurious completion notification.
-				p.finished = true;
 				stopPoller(p.procId);
 				return;
 			}
-			if (status === "running") return;
-			p.finished = true;
-			await fireCompletion(p, code);
-			// fireCompletion resets finished when delivery failed so the next tick
-			// retries; only drop the poller once the completion was handled.
-			if (!p.finished) return;
+			const handled = await fireCompletion(p, snapshot.code);
+			if (!current(p) || !handled) return;
 			stopPoller(p.procId, "completed");
 		} catch {
 			// Swallow: a single failed tick must never escape setInterval and kill the
 			// poller. The next tick retries (critical for Mac sleep/wake recovery).
 		} finally {
-			p.busy = false;
+			if (current(p)) p.busy = false;
 		}
 	}
 
@@ -163,13 +165,12 @@ export function createPollerManager(pi: ExtensionAPI): PollerManager {
 			...args,
 			timer: null,
 			busy: false,
-			finished: false,
 		};
 		pollers.set(state.procId, state);
 		emitBgLifecycle(pi, `ssh:proc:${state.procId}`, "started");
 		state.timer = setInterval(() => {
 			void tick(state);
-		}, POLL_INTERVAL_MS);
+		}, intervalMs);
 		state.timer.unref?.();
 	}
 
@@ -194,27 +195,14 @@ if os.path.isdir(root):
             notify = open(nf).read()
         except OSError:
             continue
-        pid = ''
-        try:
-            pid = open(os.path.join(p, 'pid')).read().strip()
-        except OSError:
-            pass
-        running = False
-        if pid:
-            try:
-                os.kill(int(pid), 0)
-                running = True
-            except (OSError, ValueError):
-                running = False
         out.append({
             'id': d,
             'notify': base64.b64encode(notify.encode()).decode(),
-            'running': running,
-            'notified': os.path.isfile(os.path.join(p, 'notified')),
+            'notified': any(os.path.isfile(os.path.join(p, f)) for f in ('cancelled', 'notified')),
         })
 print(json.dumps(out))
 `;
-		let entries: Array<{ id: string; notify: string; running: boolean; notified: boolean }>;
+		let entries: Array<{ id: string; notify: string; notified: boolean }>;
 		try {
 			// hasPython is probed in a login shell; use the same environment here so
 			// python3 is found on hosts where non-login PATH is minimal. Parse the last
@@ -239,16 +227,17 @@ print(json.dumps(out))
 				name: cfg.name?.trim() || e.id,
 				dir: `${root}/${e.id}`,
 				target: t,
-				alertOnSuccess: cfg.alertOnSuccess ?? true,
-				alertOnFailure: cfg.alertOnFailure ?? true,
-				alertOnKill: cfg.alertOnKill ?? false,
+				...effectiveAlerts(cfg),
 			});
 		}
 	}
 
 	return {
 		startPoller,
-		stopPoller,
+		stopPoller: (id, location) => {
+			const p = pollers.get(id);
+			if (p && matchesLocation(p.target, p.dir, location)) stopPoller(id);
+		},
 		stopAll,
 		has: (procId) => pollers.has(procId),
 		repointAll: (t) => {

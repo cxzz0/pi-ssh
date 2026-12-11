@@ -9,18 +9,25 @@ import type { SshContext } from "../context";
 import { shQuote } from "../utils";
 import { runRemoteCommand, sshFailureMessage } from "../ssh/transport";
 import { createRemoteBashOps } from "../remote-ops";
-import type { NotifyConfig } from "../poller";
+import { effectiveAlerts, type NotifyConfig } from "../poller";
+import { buildLaunchCommand } from "../process-launch";
+import { killProcess } from "../process-kill";
+import { READ_PROCESS_STATUS } from "../process-status";
 import { assertPolicyMatchesPattern, compilePattern, validateWatchPatterns, type ProcessWatch } from "../monitor";
 import { parseNotifyPolicy } from "../notify-policy";
 import {
 	buildClearCommand,
-	buildKillCommand,
 	formatProcRows,
 	listProcesses,
 	processRoot,
 	processRunScript,
 	resolveProcessRef,
 } from "../process-queries";
+
+function alertSummary(alerts: ReturnType<typeof effectiveAlerts>): string {
+	const enabled = [alerts.alertOnSuccess && "success", alerts.alertOnFailure && "failure", alerts.alertOnKill && "missing or signal-like exit status"].filter(Boolean);
+	return enabled.length ? `Completion alerts enabled for: ${enabled.join(", ")}.` : "All completion alerts are off.";
+}
 
 export function setupProcessTool(ssh: SshContext): void {
 	const { pi, localCwd, requireTarget, poller, monitors, render } = ssh;
@@ -46,9 +53,9 @@ export function setupProcessTool(ssh: SshContext): void {
 			commandPrefix: Type.Optional(Type.String({ description: "Shell code run before command" })),
 			lines: Type.Optional(Type.Number({ description: "Number of recent log lines for output (default 80)" })),
 			followSeconds: Type.Optional(Type.Number({ description: "output: stream new stdout/stderr lines live for this many seconds before returning" })),
-			alertOnSuccess: Type.Optional(Type.Boolean({ description: "start: notify when the job exits 0 (default true)" })),
-			alertOnFailure: Type.Optional(Type.Boolean({ description: "start: notify when the job exits non-zero (default true)" })),
-			alertOnKill: Type.Optional(Type.Boolean({ description: "start: notify when the job is killed by a signal (default false)" })),
+			alertOnSuccess: Type.Optional(Type.Boolean({ description: "start/attach: notify when the job exits 0 (default true)" })),
+			alertOnFailure: Type.Optional(Type.Boolean({ description: "start/attach: notify on failure (exit 1–127; default true)" })),
+			alertOnKill: Type.Optional(Type.Boolean({ description: "start/attach: notify on missing exit code or signal-like exit (128+; default true). Explicit cancellation is silent." })),
 			logWatches: Type.Optional(Type.Array(Type.Object({
 				pattern: Type.String({ description: "Regex matched per log line" }),
 				stream: Type.Optional(Type.Union([Type.Literal("stdout"), Type.Literal("stderr"), Type.Literal("both")], { description: "Stream to watch (default both)" })),
@@ -106,25 +113,9 @@ export function setupProcessTool(ssh: SshContext): void {
 				// Persist the completion-notification config so pollers re-arm after a
 				// reconnect / pi restart (poller.rehydrate reads this). logWatches are NOT
 				// written here anymore — each becomes its own standalone monitor file below.
-				const notifyJson = JSON.stringify({
-					name,
-					alertOnSuccess: params.alertOnSuccess ?? true,
-					alertOnFailure: params.alertOnFailure ?? true,
-					alertOnKill: params.alertOnKill ?? false,
-				} satisfies NotifyConfig);
-				const cmd = [
-					`mkdir -p ${shQuote(dir)}`,
-					`printf %s ${shQuote(name)} > ${shQuote(`${dir}/name`)}`,
-					`printf %s ${shQuote(params.command)} > ${shQuote(`${dir}/command`)}`,
-					`printf %s ${shQuote(notifyJson)} > ${shQuote(`${dir}/notify.json`)}`,
-					`cat > ${shQuote(`${dir}/run.sh`)}`,
-					`chmod +x ${shQuote(`${dir}/run.sh`)}`,
-					// Group with { ...; } so `&` backgrounds only nohup; echo $! then captures
-					// ITS pid. Without the braces, `&` would background the whole `&&` setup
-					// chain and `echo $! > pid` would run before mkdir created the dir.
-					`{ nohup setsid bash ${shQuote(`${dir}/run.sh`)} > ${shQuote(`${dir}/stdout.log`)} 2> ${shQuote(`${dir}/stderr.log`)} < /dev/null & echo $! > ${shQuote(`${dir}/pid`)}; }`,
-					`printf %s ${shQuote(procId)}`,
-				].join(" && ");
+				const alerts = effectiveAlerts(params);
+				const notifyJson = JSON.stringify({ name, ...alerts } satisfies NotifyConfig);
+				const cmd = buildLaunchCommand(root, procId, name, notifyJson, Buffer.byteLength(params.command));
 				const r = await runRemoteCommand(t, cmd, { stdin: script, signal });
 				if (r.code !== 0) throw new Error(`${sshFailureMessage(r)}: ${r.stderr.toString().trim() || r.stdout.toString().trim()}`);
 				// Record this as the most recent run of `name` so an older run's late
@@ -135,9 +126,7 @@ export function setupProcessTool(ssh: SshContext): void {
 					name,
 					dir,
 					target: t,
-					alertOnSuccess: params.alertOnSuccess ?? true,
-					alertOnFailure: params.alertOnFailure ?? true,
-					alertOnKill: params.alertOnKill ?? false,
+					...alerts,
 					startedAt: Date.now(),
 				});
 				// Each logWatch becomes a first-class, persisted standalone monitor bound to
@@ -145,13 +134,7 @@ export function setupProcessTool(ssh: SshContext): void {
 				// and auto-remove when the job ends; manageable via ssh_monitor.
 				const watchCount = watchSpecs.length;
 				if (watchCount) await monitors.createForProcess(t, procId, watchSpecs, name);
-				// Point-of-need discovery: completion alerts are on by default, so the only
-				// job that still needs the nudge is one that explicitly switched success
-				// alerts off — it keeps alerting on failure, and logWatches remain available.
-				const silencedSuccess = params.alertOnSuccess === false && params.alertOnKill !== true && watchCount === 0;
-				const tip = silencedSuccess
-					? "\nSuccess alerts are off for this job; it will still notify you if it fails — do not poll. Pass logWatches to also be notified when a log line matches."
-					: "";
+				const tip = alerts.alertOnSuccess ? "" : `\nSuccess alerts are off for this job. ${alertSummary(alerts)}`;
 				return { content: [{ type: "text" as const, text: `Started remote process ${procId} (${name})\nstdout: ${dir}/stdout.log\nstderr: ${dir}/stderr.log${tip}` }], details: { id: procId, name, stdout: `${dir}/stdout.log`, stderr: `${dir}/stderr.log` } };
 			}
 
@@ -200,30 +183,28 @@ export function setupProcessTool(ssh: SshContext): void {
 				// written (preserving the first-class invariant).
 				const legacyWatches = saved.watches ?? [];
 				validateWatchPatterns(legacyWatches);
+				const alerts = effectiveAlerts(params, saved);
 				const persistCfg: NotifyConfig = {
 					name,
-					alertOnSuccess: params.alertOnSuccess ?? saved.alertOnSuccess ?? true,
-					alertOnFailure: params.alertOnFailure ?? saved.alertOnFailure ?? true,
-					alertOnKill: params.alertOnKill ?? saved.alertOnKill ?? false,
+					...alerts,
 					...(legacyWatches.length ? { watches: legacyWatches } : {}),
 				};
 				// Persist merged prefs and clear the notified marker so a finished job
 				// re-fires its completion exactly once for this explicit attach.
-				const persist = `d=${shQuote(dir)}; printf %s ${shQuote(JSON.stringify(persistCfg))} > "$d/notify.json"; rm -f "$d/notified"`;
-				await runRemoteCommand(t, persist, { signal, login: false }).catch(() => {});
+				const persist = `d=${shQuote(dir)}; [[ ! -f "$d/cancelled" ]] || { echo 'process was cancelled' >&2; exit 2; }; printf %s ${shQuote(JSON.stringify(persistCfg))} > "$d/notify.json" && rm -f "$d/notified"`;
+				const written = await runRemoteCommand(t, persist, { signal, login: false });
+				if (written.code !== 0) throw new Error(written.stderr.toString().trim() || sshFailureMessage(written));
 				poller.startPoller({
 					procId,
 					name,
 					dir,
 					target: t,
-					alertOnSuccess: persistCfg.alertOnSuccess ?? true,
-					alertOnFailure: persistCfg.alertOnFailure ?? true,
-					alertOnKill: persistCfg.alertOnKill ?? false,
+					...alerts,
 				});
 				if (legacyWatches.length) monitors.armLegacyWatches(t, procId, legacyWatches, { offsets, name });
 				if (userWatches.length) await monitors.createForProcess(t, procId, userWatches, name, offsets);
 				const watching = legacyWatches.length + userWatches.length;
-				return { content: [{ type: "text" as const, text: `${resolvedNote}Watching ${procId} (${name}). Will notify on completion${watching ? " and matching log lines" : ""}.` }], details: undefined };
+				return { content: [{ type: "text" as const, text: `${resolvedNote}Process ${procId} (${name}). ${alertSummary(alerts)}${watching ? " Watching for matching log lines." : ""}` }], details: undefined };
 			}
 
 			if (params.action === "output") {
@@ -244,7 +225,7 @@ export function setupProcessTool(ssh: SshContext): void {
 						.exec(`timeout ${follow} tail -n ${lines} -F stdout.log stderr.log 2>/dev/null`, dir, { onData, signal, timeout: follow + 15 })
 						.catch(() => {});
 				}
-				const cmd = `d=${shQuote(dir)}; test -d "$d" || { echo 'process not found' >&2; exit 2; }; echo '--- stdout ---'; tail -n ${lines} "$d/stdout.log" 2>/dev/null || true; echo '--- stderr ---'; tail -n ${lines} "$d/stderr.log" 2>/dev/null || true; pid=$(cat "$d/pid" 2>/dev/null || true); if [ -f "$d/exit_code" ]; then echo "--- exited, code: $(cat "$d/exit_code") ---"; elif [ -n "$pid" ] && kill -0 "$pid" 2>/dev/null; then echo "--- still running (pid $pid) ---"; else echo '--- exited (no exit code recorded) ---'; fi`;
+				const cmd = `d=${shQuote(dir)}; test -d "$d" || { echo 'process not found' >&2; exit 2; }; echo '--- stdout ---'; tail -n ${lines} "$d/stdout.log" 2>/dev/null || true; echo '--- stderr ---'; tail -n ${lines} "$d/stderr.log" 2>/dev/null || true; ${READ_PROCESS_STATUS}; if [[ "$status" == cancelled ]]; then echo '--- cancelled ---'; elif [[ -n "$code" ]]; then echo "--- exited, code: $code ---"; elif [[ "$status" == running ]]; then echo "--- still running (pid $pid) ---"; else echo '--- exited (no exit code recorded) ---'; fi`;
 				const r = await runRemoteCommand(t, cmd, { signal });
 				if (r.code !== 0) throw new Error(`${sshFailureMessage(r)}: ${r.stderr.toString().trim() || r.stdout.toString().trim()}`);
 				return { content: [{ type: "text" as const, text: `${resolvedNote}${r.stdout.toString() || "(no output)"}` }], details: undefined };
@@ -254,14 +235,8 @@ export function setupProcessTool(ssh: SshContext): void {
 				return { content: [{ type: "text" as const, text: `${resolvedNote}stdout: ${dir}/stdout.log\nstderr: ${dir}/stderr.log\nrun script: ${dir}/run.sh` }], details: { stdout: `${dir}/stdout.log`, stderr: `${dir}/stderr.log`, script: `${dir}/run.sh` } };
 			}
 
-			// Agent-initiated kill: drop the poller and any process-bound monitors first
-			// so they do not fire a spurious completion/watch notification for an expected
-			// teardown.
-			poller.stopPoller(procId);
-			monitors.stopForProcess(procId);
-			const r = await runRemoteCommand(t, buildKillCommand(dir), { signal });
-			if (r.code !== 0) throw new Error(`${sshFailureMessage(r)}: ${r.stderr.toString().trim() || r.stdout.toString().trim()}`);
-			return { content: [{ type: "text" as const, text: `${resolvedNote}${r.stdout.toString().trim()}` }], details: undefined };
+			const message = await killProcess(ssh, t, procId, signal);
+			return { content: [{ type: "text" as const, text: `${resolvedNote}${message}` }], details: undefined };
 		},
 	});
 }

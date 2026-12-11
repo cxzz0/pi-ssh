@@ -16,6 +16,7 @@ import type { SshTarget } from "./types";
 import { shQuote } from "./utils";
 import { runRemoteCommand } from "./ssh/transport";
 import { processRoot } from "./process-queries";
+import { buildStatusCommand, parseProcessStatus } from "./process-status";
 
 // The source union. Phase 3 widens this; `process` stays first/unchanged.
 export type MonitorSource =
@@ -32,6 +33,8 @@ export type SourceRuntime =
 
 /** What one poll observed this tick. The engine turns this into matches/teardown. */
 export interface PollResult {
+	/** Remote cancellation is in progress. Retry without advancing offsets or firing a stall. */
+	deferred?: boolean;
 	/** New complete lines to run the regex on (stream known for process, absent otherwise). */
 	matches?: { stream?: "stdout" | "stderr"; line: string }[];
 	/** A probe sample (predicate path); Phase 3c. */
@@ -102,12 +105,11 @@ function procDir(t: SshTarget, procId: string): string {
 // Process status, used only to decide when to auto-tear-down a process-bound
 // monitor. A transient SSH failure returns "running" so a flaky tick during a
 // reconnect blip never spuriously removes a live monitor.
-async function procStatus(t: SshTarget, dir: string): Promise<"running" | "done" | "gone"> {
-	const cmd = `d=${shQuote(dir)}; if [ ! -d "$d" ]; then echo gone; else pid=$(cat "$d/pid" 2>/dev/null || true); if [ -n "$pid" ] && kill -0 "$pid" 2>/dev/null; then echo running; else echo done; fi; fi`;
-	const r = await runRemoteCommand(t, cmd, { timeout: 20, login: false });
+async function procStatus(t: SshTarget, dir: string): Promise<"running" | "done" | "gone" | "cancelled" | "cancelling"> {
+	const r = await runRemoteCommand(t, buildStatusCommand(dir), { timeout: 20, login: false });
+	if (r.code === 75) return "cancelling";
 	if (r.code !== 0) return "running";
-	const out = r.stdout.toString().trim().split("\n").pop() || "";
-	return out === "gone" ? "gone" : out === "done" ? "done" : "running";
+	return parseProcessStatus(r.stdout.toString())?.status ?? "running";
 }
 
 async function eofOffsets(t: SshTarget, dir: string, stream: "stdout" | "stderr" | "both"): Promise<Record<string, number>> {
@@ -126,8 +128,9 @@ const ProcessSourceDriver: SourceDriver = {
 		if (source.kind !== "process") return;
 		const dir = procDir(t, source.procId);
 		const status = await procStatus(t, dir);
+		if (status === "cancelling") throw new Error(`Process ${source.procId} is being cancelled.`);
 		if (status === "gone") throw new Error(`Process ${source.procId} not found (no ${dir}). Start it with ssh_process or check the id with ssh_process list.`);
-		if (status === "done") throw new Error(`Process ${source.procId} has already exited; a monitor only matches NEW log lines, so there is nothing to watch. Inspect past output with ssh_process output instead.`);
+		if (status === "done" || status === "cancelled") throw new Error(`Process ${source.procId} has already exited; a monitor only matches NEW log lines, so there is nothing to watch. Inspect past output with ssh_process output instead.`);
 	},
 	async initRuntime(t, source) {
 		if (source.kind !== "process") return processRuntime("", {});
@@ -149,7 +152,8 @@ const ProcessSourceDriver: SourceDriver = {
 		const status = await procStatus(t, srt.dir);
 		// Source process cleared/removed: orphaned monitor, tear it down without a
 		// final sweep (mirrors the poller gone→stop path).
-		if (status === "gone") return { vanished: true };
+		if (status === "cancelling") return { deferred: true };
+		if (status === "gone" || status === "cancelled") return { vanished: true };
 		// A latched one-shot probes liveness only: skip the read so offsets stay frozen
 		// (a later pattern re-arm re-scans the lines logged while latched) and no extra
 		// tail round-trips run per tick.

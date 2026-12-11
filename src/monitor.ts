@@ -13,6 +13,8 @@ import type { SshTarget, WatchSpec } from "./types";
 import { formatDuration, shQuote } from "./utils";
 import { runRemoteCommand } from "./ssh/transport";
 import { processRoot } from "./process-queries";
+import { killPending } from "./process-kill";
+import { matchesLocation, type JobLocation } from "./process-status";
 import { emitBgLifecycle, sendProcessMessage } from "./notify";
 import { makeNotifyGate, policyLabel, type GateDecision, type NotifyGate, type NotifyPolicy } from "./notify-policy";
 import { DRIVERS, processRuntime, sourceLabel, streamsOf, type MonitorSource, type SourceRuntime } from "./sources";
@@ -147,7 +149,7 @@ export interface MonitorManager {
 	resume(id: string): Promise<void>;
 	remove(id: string): Promise<void>;
 	/** Stop (and drop) every monitor bound to a process — used on agent-initiated kill. */
-	stopForProcess(procId: string): void;
+	stopForProcess(procId: string, location?: JobLocation): Promise<void>;
 	has(id: string): boolean;
 	/** Repoint every live monitor at a new connection (same host+cwd reconnect). */
 	repointAll(t: SshTarget): void;
@@ -189,9 +191,11 @@ export function silenceDue(s: { expectEveryMs?: number; silenceFired: boolean; l
 	return now - (s.lastMatchAt ?? s.startedAt) > s.expectEveryMs;
 }
 
-export function createMonitorManager(pi: ExtensionAPI): MonitorManager {
+export function createMonitorManager(pi: ExtensionAPI, intervalMs = POLL_INTERVAL_MS): MonitorManager {
 	const monitors = new Map<string, MonitorState>();
 	const activeLifecycleIds = new Set<string>();
+	const removals = new Set<string>();
+	const canSweep = (m: MonitorState) => monitors.get(m.id) === m && !m.paused && !removals.has(m.id) && !(m.srt.kind === "process" && killPending(m.target, m.srt.dir));
 	let timer: NodeJS.Timeout | null = null;
 
 	const emit = (content: string, details: Record<string, unknown>): void => sendProcessMessage(pi, content, details);
@@ -200,7 +204,7 @@ export function createMonitorManager(pi: ExtensionAPI): MonitorManager {
 	// so observers like Exocom show `waiting_bg` accurately without leaking stuck active jobs.
 	function syncMonitorLifecycle(m: MonitorState): void {
 		const id = `ssh:mon:${m.id}`;
-		const active = monitors.has(m.id) && !m.paused && !m.finished && !(m.fired && isOneShot(m));
+		const active = monitors.get(m.id) === m && !m.paused && !m.finished && !(m.fired && isOneShot(m));
 		if (active && !activeLifecycleIds.has(id)) {
 			activeLifecycleIds.add(id);
 			emitBgLifecycle(pi, id, "started");
@@ -216,7 +220,7 @@ export function createMonitorManager(pi: ExtensionAPI): MonitorManager {
 			// One shared timer; each monitor sweeps concurrently under its own busy
 			// guard so a slow/stuck source never blocks the others (§9.2).
 			for (const m of monitors.values()) void sweepMonitor(m);
-		}, POLL_INTERVAL_MS);
+		}, intervalMs);
 		timer.unref?.();
 	}
 
@@ -351,13 +355,17 @@ export function createMonitorManager(pi: ExtensionAPI): MonitorManager {
 	// (liveness, offsets, sampling); this loop applies the regex + notify gate and
 	// handles teardown. Adding a source kind means adding a driver, not editing this.
 	async function sweepMonitor(m: MonitorState): Promise<void> {
-		if (m.paused || m.busy || m.finished) return;
+		if (!canSweep(m) || m.busy || m.finished) return;
 		m.busy = true;
 		try {
 			// A latched one-shot reads nothing (offsets frozen) but still probes liveness
 			// so it tears down when its source ends — same as the pre-refactor sweep.
 			const readDeltas = !(m.fired && isOneShot(m));
-			const result = await DRIVERS[m.source.kind].poll(m.target, m.source, m.srt, { readDeltas });
+			// Commit offsets only if this sweep can still deliver its matches.
+			const srt = m.srt.kind === "process" ? { ...m.srt, off: { ...m.srt.off } } : { ...m.srt };
+			const result = await DRIVERS[m.source.kind].poll(m.target, m.source, srt, { readDeltas });
+			if (!canSweep(m) || result.deferred) return;
+			m.srt = srt;
 			if (result.vanished) {
 				// Source gone for good (e.g. process dir cleared): orphaned monitor, tear it
 				// down (and delete its persisted file for standalone monitors), no final sweep.
@@ -394,7 +402,7 @@ export function createMonitorManager(pi: ExtensionAPI): MonitorManager {
 		} catch {
 			// Swallow: a single failed tick must never escape and kill the scheduler.
 		} finally {
-			m.busy = false;
+			if (monitors.get(m.id) === m) m.busy = false;
 		}
 	}
 
@@ -422,8 +430,14 @@ export function createMonitorManager(pi: ExtensionAPI): MonitorManager {
 	// process kill — wants the file cleaned up. stopAll() bypasses this (files persist
 	// across a disconnect so they rehydrate on the next connect).
 	async function removeInternal(m: MonitorState): Promise<void> {
-		dropFromMap(m.id);
-		await deleteFile(m);
+		if (monitors.get(m.id) !== m || removals.has(m.id)) return;
+		removals.add(m.id);
+		try {
+			await deleteFile(m);
+			if (monitors.get(m.id) === m) dropFromMap(m.id);
+		} finally {
+			removals.delete(m.id);
+		}
 	}
 
 	function addMonitor(state: MonitorState): void {
@@ -629,10 +643,10 @@ export function createMonitorManager(pi: ExtensionAPI): MonitorManager {
 		await removeInternal(m);
 	}
 
-	function stopForProcess(procId: string): void {
-		for (const m of [...monitors.values()]) {
-			if (m.source.kind === "process" && m.source.procId === procId) void removeInternal(m);
-		}
+	async function stopForProcess(procId: string, location?: JobLocation): Promise<void> {
+		await Promise.all([...monitors.values()]
+			.filter(m => m.source.kind === "process" && m.source.procId === procId && m.srt.kind === "process" && matchesLocation(m.target, m.srt.dir, location))
+			.map(removeInternal));
 	}
 
 	// Re-arm monitors after a (re)connect or pi restart: standalone monitors from
@@ -661,7 +675,7 @@ procs = {}
 if os.path.isdir(proot):
     for d in sorted(os.listdir(proot)):
         pp = os.path.join(proot, d)
-        if not os.path.isdir(pp):
+        if not os.path.isdir(pp) or os.path.isfile(os.path.join(pp, 'cancelled')):
             continue
         pid = ''
         try:
@@ -669,7 +683,7 @@ if os.path.isdir(proot):
         except OSError:
             pass
         running = False
-        if pid:
+        if pid.isdigit() and int(pid) > 1 and not os.path.isfile(os.path.join(pp, 'exit_code')):
             try:
                 os.kill(int(pid), 0)
                 running = True
@@ -709,7 +723,7 @@ print(json.dumps({'monitors': mons, 'procs': procs}))
 				continue;
 			}
 			const source = spec.source;
-			if (!spec.id || monitors.has(spec.id) || (source?.kind !== "process" && source?.kind !== "file" && source?.kind !== "probe")) continue;
+			if (!spec.id || removals.has(spec.id) || monitors.has(spec.id) || (source?.kind !== "process" && source?.kind !== "file" && source?.kind !== "probe")) continue;
 			if (source.kind === "process" && !parsed.procs[source.procId]) {
 				// Bound process is gone: drop the stale monitor file. (file: sources have no
 				// bound process and are never reaped here — only an explicit remove drops them.)
@@ -726,6 +740,7 @@ print(json.dumps({'monitors': mons, 'procs': procs}))
 				} else {
 					srt = await DRIVERS[source.kind].rehydrateRuntime(t, source);
 				}
+				if (monitors.has(spec.id) || removals.has(spec.id)) continue;
 				const state = buildState({ id: spec.id, kind: "standalone", source, pattern: spec.pattern, repeat: !!spec.repeat, name: spec.name, paused: !!spec.paused, target: t, srt, notify: spec.notify, template: spec.template, notifyWhen: spec.notifyWhen, expectEveryMs: spec.expectEveryMs });
 				addMonitor(state);
 			} catch {

@@ -7,10 +7,11 @@
 import type { SshTarget } from "./types";
 import { buildEnvExports, shQuote, toRemotePath } from "./utils";
 import { runRemoteCommand, sshFailureMessage } from "./ssh/transport";
+import { processRoot, READ_PROCESS_STATUS } from "./process-status";
 
-export function processRoot(t: SshTarget): string {
-	return `${t.remoteCwd}/.pi-ssh-processes`;
-}
+export { buildKillCommand } from "./process-kill";
+
+export { processRoot };
 
 export interface ProcRow {
 	id: string;
@@ -25,7 +26,7 @@ export interface ProcRow {
 // Single source of truth for the process listing. The structured parse below and
 // the ssh_process `list` text output both derive from this one command.
 export function buildProcessListCommand(root: string): string {
-	return `root=${shQuote(root)}; if [ ! -d "$root" ]; then echo 'No remote processes.'; exit 0; fi; found=0; for d in "$root"/*; do [ -d "$d" ] || continue; found=1; id=$(basename "$d"); pid=$(cat "$d/pid" 2>/dev/null || true); name=$(cat "$d/name" 2>/dev/null || true); if [ -n "$pid" ] && kill -0 "$pid" 2>/dev/null; then status=running; code='-'; else status=exited; code=$(cat "$d/exit_code" 2>/dev/null || true); [ -n "$code" ] || code='?'; fi; printf '%s\t%s\texit=%s\tpid=%s\t%s\n' "$id" "$status" "$code" "$pid" "$name"; done; [ "$found" -eq 0 ] && echo 'No remote processes.' || true`;
+	return `root=${shQuote(root)}; if [ ! -d "$root" ]; then echo 'No remote processes.'; exit 0; fi; found=0; for d in "$root"/*; do [ -d "$d" ] || continue; found=1; id=$(basename "$d"); name=$(cat "$d/name" 2>/dev/null || true); ${READ_PROCESS_STATUS}; if [[ "$status" == running ]]; then code='-'; else status=exited; code=\${code:-?}; fi; printf '%s\t%s\texit=%s\tpid=%s\t%s\n' "$id" "$status" "$code" "$pid" "$name"; done; [ "$found" -eq 0 ] && echo 'No remote processes.' || true`;
 }
 
 export function parseProcRows(text: string): ProcRow[] {
@@ -36,9 +37,10 @@ export function parseProcRows(text: string): ProcRow[] {
 		if (parts.length < 5) continue;
 		const [id, statusRaw, exitField, pidField] = parts;
 		const name = parts.slice(4).join("\t");
-		const status = statusRaw === "running" ? "running" : "exited";
+		if (statusRaw !== "running" && statusRaw !== "exited") continue;
+		const status = statusRaw;
 		const codeStr = exitField.startsWith("exit=") ? exitField.slice(5) : "";
-		const code = status === "running" || codeStr === "?" || codeStr === "-" || codeStr === "" ? null : Number.parseInt(codeStr, 10);
+		const code = status === "exited" && /^\d+$/.test(codeStr) ? Number(codeStr) : null;
 		const pid = pidField.startsWith("pid=") ? pidField.slice(4) : pidField;
 		const base = id.split("-")[0];
 		const ms = Number.parseInt(base, 36);
@@ -76,7 +78,10 @@ export function resolveProcessRef(
 	opts?: { preferRunning?: boolean },
 ): ProcessRefResolution {
 	const id = ref.id?.trim();
-	if (id) return { id, matchedBy: "id" };
+	if (id) {
+		if (!/^[\w-]+$/.test(id)) throw new Error("Invalid remote process id");
+		return { id, matchedBy: "id" };
+	}
 	const name = ref.name?.trim();
 	if (!name) throw new Error("ssh_process requires id or name for this action");
 	const matches = rows.filter((r) => r.name === name);
@@ -89,12 +94,8 @@ export function resolveProcessRef(
 	return { id: matches[0].id, row: matches[0], matchedBy: "name" };
 }
 
-export function buildKillCommand(dir: string): string {
-	return `d=${shQuote(dir)}; test -d "$d" || { echo 'process not found' >&2; exit 2; }; pid=$(cat "$d/pid" 2>/dev/null || true); test -n "$pid" || { echo 'pid not found' >&2; exit 2; }; kill "$pid" 2>/dev/null || true; sleep 1; kill -9 "$pid" 2>/dev/null || true; printf 'killed %s\n' "$pid"`;
-}
-
 export function buildClearCommand(root: string): string {
-	return `root=${shQuote(root)}; if [ ! -d "$root" ]; then echo 'No remote processes.'; exit 0; fi; removed=0; kept=0; for d in "$root"/*; do [ -d "$d" ] || continue; pid=$(cat "$d/pid" 2>/dev/null || true); if [ -n "$pid" ] && kill -0 "$pid" 2>/dev/null; then kept=$((kept+1)); continue; fi; rm -rf "$d" && removed=$((removed+1)); done; rmdir "$root" 2>/dev/null || true; printf 'Cleared %s finished process(es); %s still running.\n' "$removed" "$kept"`;
+	return `root=${shQuote(root)}; if [ ! -d "$root" ]; then echo 'No remote processes.'; exit 0; fi; removed=0; kept=0; for d in "$root"/*; do [ -d "$d" ] || continue; ${READ_PROCESS_STATUS}; if [[ "$status" == running || -d "$d/cancelling" ]]; then kept=$((kept+1)); continue; fi; rm -rf "$d" && removed=$((removed+1)); done; rmdir "$root" 2>/dev/null || true; printf 'Cleared %s finished process(es); %s still running.\n' "$removed" "$kept"`;
 }
 
 export function processRunScript(
@@ -110,18 +111,7 @@ export function processRunScript(
 	const cwd = params.cwd?.trim() ? toRemotePath(params.cwd, localCwd, t.remoteCwd, t.remoteHome) : t.remoteCwd;
 	const lines = [
 		"#!/usr/bin/env bash",
-		// Resolve the process dir (where run.sh lives) so we can record the exit code there.
-		`__pi_dir="$(cd "$(dirname "\${BASH_SOURCE[0]}")" && pwd)"`,
-		// Record the final exit status on ANY exit (normal end, explicit `exit N`,
-		// or error under set -e). A trailing capture line would be skipped whenever
-		// the command itself calls exit, so an EXIT trap is the robust choice.
-		`trap '__pi_rc=$?; printf %s "$__pi_rc" > "$__pi_dir/exit_code"' EXIT`,
-		// Record our own pid authoritatively. The launcher seeds pid with `echo $!`,
-		// but that is the `setsid` pid which on some systems is a short-lived parent;
-		// $$ here is the real job pid that list/output/kill rely on. Atomic mv avoids
-		// a torn read against the launcher's seed write.
-		`printf %s "$$" > "$__pi_dir/pid.tmp" && mv -f "$__pi_dir/pid.tmp" "$__pi_dir/pid"`,
-		`cd -- ${shQuote(cwd)}`,
+		`cd -- ${shQuote(cwd)} || exit $?`,
 	];
 	lines.push(...buildEnvExports({ ...t.defaultEnv, ...params.env }));
 	if (t.defaultCommandPrefix?.trim()) lines.push(t.defaultCommandPrefix);

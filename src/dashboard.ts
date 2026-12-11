@@ -8,7 +8,8 @@ import type { SshContext } from "./context";
 import { formatDuration, shQuote } from "./utils";
 import { runRemoteCommand, sshFailureMessage } from "./ssh/transport";
 import { createRemoteBashOps } from "./remote-ops";
-import { buildClearCommand, buildKillCommand, listProcesses, type ProcRow, processRoot } from "./process-queries";
+import { buildClearCommand, listProcesses, type ProcRow, processRoot } from "./process-queries";
+import { killProcess } from "./process-kill";
 import { runSshDoctor } from "./doctor";
 
 export function setupDashboard(ctx: SshContext): void {
@@ -26,7 +27,6 @@ export function setupDashboard(ctx: SshContext): void {
 		profileNames,
 		profilesPath,
 		saveProfile,
-		poller,
 	} = ctx;
 
 	function padRight(s: string, n: number): string {
@@ -462,13 +462,13 @@ Manage:
 			const t = getTarget();
 			const r = this.rows[this.sel];
 			if (!t || !r) return;
-			poller.stopPoller(r.id);
 			try {
-				await runRemoteCommand(t, buildKillCommand(`${processRoot(t)}/${r.id}`));
+				await killProcess(ctx, t, r.id);
+				await this.poll(true);
 			} catch (e) {
 				this.err = e instanceof Error ? e.message : String(e);
+				this.tui.requestRender();
 			}
-			await this.poll(true);
 		}
 
 		private async clearFinished(): Promise<void> {

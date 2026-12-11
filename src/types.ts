@@ -50,7 +50,6 @@ export interface PollerState {
 	alertOnKill: boolean;
 	timer: NodeJS.Timeout | null;
 	busy: boolean;
-	finished: boolean;
 	/** Epoch ms when this poller started tracking the job. Known for fresh starts
 	 * (used to report run duration); absent for jobs rehydrated after a restart. */
 	startedAt?: number;
