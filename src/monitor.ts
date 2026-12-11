@@ -13,7 +13,7 @@ import type { SshTarget, WatchSpec } from "./types";
 import { formatDuration, shQuote } from "./utils";
 import { runRemoteCommand } from "./ssh/transport";
 import { processRoot } from "./process-queries";
-import { sendProcessMessage } from "./notify";
+import { emitBgLifecycle, sendProcessMessage } from "./notify";
 import { makeNotifyGate, policyLabel, type GateDecision, type NotifyGate, type NotifyPolicy } from "./notify-policy";
 import { DRIVERS, processRuntime, sourceLabel, streamsOf, type MonitorSource, type SourceRuntime } from "./sources";
 import { evalExpr, parseExpr, type Ast } from "./expr";
@@ -191,9 +191,24 @@ export function silenceDue(s: { expectEveryMs?: number; silenceFired: boolean; l
 
 export function createMonitorManager(pi: ExtensionAPI): MonitorManager {
 	const monitors = new Map<string, MonitorState>();
+	const activeLifecycleIds = new Set<string>();
 	let timer: NodeJS.Timeout | null = null;
 
 	const emit = (content: string, details: Record<string, unknown>): void => sendProcessMessage(pi, content, details);
+
+	// Track whether a monitor can still wake the agent (unpaused, live, not a latched one-shot)
+	// so observers like Exocom show `waiting_bg` accurately without leaking stuck active jobs.
+	function syncMonitorLifecycle(m: MonitorState): void {
+		const id = `ssh:mon:${m.id}`;
+		const active = monitors.has(m.id) && !m.paused && !m.finished && !(m.fired && isOneShot(m));
+		if (active && !activeLifecycleIds.has(id)) {
+			activeLifecycleIds.add(id);
+			emitBgLifecycle(pi, id, "started");
+		} else if (!active && activeLifecycleIds.has(id)) {
+			activeLifecycleIds.delete(id);
+			emitBgLifecycle(pi, id, m.finished || (m.fired && isOneShot(m)) ? "completed" : "aborted");
+		}
+	}
 
 	function ensureTimer(): void {
 		if (timer) return;
@@ -216,6 +231,7 @@ export function createMonitorManager(pi: ExtensionAPI): MonitorManager {
 		const m = monitors.get(id);
 		if (!m) return;
 		monitors.delete(id);
+		syncMonitorLifecycle(m);
 		maybeStopTimer();
 	}
 
@@ -296,7 +312,10 @@ export function createMonitorManager(pi: ExtensionAPI): MonitorManager {
 		m.captures = captures;
 		const decision = m.gate.onMatch({ line, captures: m.captures, matchCount: m.matchCount, now: m.lastMatchAt });
 		if (decision.fire) emitMonitor(m, decision, stream, line);
-		if (isOneShot(m)) m.fired = true;
+		if (isOneShot(m)) {
+			m.fired = true;
+			syncMonitorLifecycle(m);
+		}
 	}
 
 	// Probe predicate path: a probe poll returns a {stdout, exitCode} sample, not log
@@ -322,7 +341,10 @@ export function createMonitorManager(pi: ExtensionAPI): MonitorManager {
 		const line = `${probe.stdout} (exit ${probe.exitCode})`;
 		const decision = m.gate.onMatch({ line, captures: m.captures, matchCount: m.matchCount, now });
 		if (decision.fire) emitMonitor(m, decision, undefined, line);
-		if (isOneShot(m)) m.fired = true;
+		if (isOneShot(m)) {
+			m.fired = true;
+			syncMonitorLifecycle(m);
+		}
 	}
 
 	// Source-agnostic orchestration: the per-kind SourceDriver does the polling
@@ -406,6 +428,7 @@ export function createMonitorManager(pi: ExtensionAPI): MonitorManager {
 
 	function addMonitor(state: MonitorState): void {
 		monitors.set(state.id, state);
+		syncMonitorLifecycle(state);
 		ensureTimer();
 	}
 
@@ -582,6 +605,7 @@ export function createMonitorManager(pi: ExtensionAPI): MonitorManager {
 			m.template = nextTemplate;
 			m.gate = makeNotifyGate(nextNotify, { template: nextTemplate });
 		}
+		syncMonitorLifecycle(m);
 		await persist(m);
 		return m;
 	}
@@ -589,12 +613,14 @@ export function createMonitorManager(pi: ExtensionAPI): MonitorManager {
 	async function pause(id: string): Promise<void> {
 		const m = getMonitor(id);
 		m.paused = true;
+		syncMonitorLifecycle(m);
 		await persist(m);
 	}
 
 	async function resume(id: string): Promise<void> {
 		const m = getMonitor(id);
 		m.paused = false;
+		syncMonitorLifecycle(m);
 		await persist(m);
 	}
 

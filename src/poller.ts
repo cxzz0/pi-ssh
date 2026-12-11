@@ -12,7 +12,7 @@ import type { PollerState, SshTarget, WatchSpec } from "./types";
 import { formatDuration, shQuote } from "./utils";
 import { runRemoteCommand } from "./ssh/transport";
 import { processRoot } from "./process-queries";
-import { sendProcessMessage } from "./notify";
+import { emitBgLifecycle, sendProcessMessage, type BgLifecycleStatus } from "./notify";
 
 const POLL_INTERVAL_MS = 3000;
 
@@ -62,12 +62,13 @@ export function createPollerManager(pi: ExtensionAPI): PollerManager {
 
 	const emit = (content: string, details: Record<string, unknown>): void => sendProcessMessage(pi, content, details);
 
-	function stopPoller(procId: string): void {
+	function stopPoller(procId: string, lifecycleStatus: Exclude<BgLifecycleStatus, "started"> = "aborted"): void {
 		const p = pollers.get(procId);
 		if (!p) return;
 		if (p.timer) clearInterval(p.timer);
 		p.timer = null;
 		pollers.delete(procId);
+		emitBgLifecycle(pi, `ssh:proc:${procId}`, lifecycleStatus);
 	}
 
 	function stopAll(): void {
@@ -146,7 +147,7 @@ export function createPollerManager(pi: ExtensionAPI): PollerManager {
 			// fireCompletion resets finished when delivery failed so the next tick
 			// retries; only drop the poller once the completion was handled.
 			if (!p.finished) return;
-			stopPoller(p.procId);
+			stopPoller(p.procId, "completed");
 		} catch {
 			// Swallow: a single failed tick must never escape setInterval and kill the
 			// poller. The next tick retries (critical for Mac sleep/wake recovery).
@@ -165,6 +166,7 @@ export function createPollerManager(pi: ExtensionAPI): PollerManager {
 			finished: false,
 		};
 		pollers.set(state.procId, state);
+		emitBgLifecycle(pi, `ssh:proc:${state.procId}`, "started");
 		state.timer = setInterval(() => {
 			void tick(state);
 		}, POLL_INTERVAL_MS);
