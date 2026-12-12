@@ -6,6 +6,7 @@ import { join } from "node:path";
 import type { SshTarget } from "./types";
 import { createPollerManager } from "./poller";
 import { createMonitorManager } from "./monitor";
+import { sendProcessMessage } from "./notify";
 
 const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
 
@@ -42,6 +43,23 @@ function makeTarget(): SshTarget {
 		hasPython: false,
 	} as unknown as SshTarget;
 }
+
+test("SSH alerts steer a busy session and still wake an idle one", () => {
+	const sent: Array<{ msg: any; opts: unknown }> = [];
+	const pi = { sendMessage: (msg: unknown, opts: unknown) => sent.push({ msg, opts }) } as any;
+	const start = Date.now();
+	const details = { kind: "completion", outcome: "failure", code: 1, procId: "job1" };
+	sendProcessMessage(pi, "build failed", details);
+	assert.equal(sent.length, 1);
+	const { msg, opts } = sent[0];
+	assert.deepEqual(opts, { triggerTurn: true, deliverAs: "steer" });
+	assert.equal(msg.customType, "ssh-process");
+	assert.equal(msg.content, "build failed");
+	assert.equal(msg.details.deliveryMode, "steer");
+	assert.ok(start <= msg.details.queuedAt && msg.details.queuedAt <= Date.now());
+	assert.equal(msg.details.procId, details.procId);
+	assert.equal(msg.details.code, 1);
+});
 
 test("poller emits task:subagent:lifecycle started on start and aborted/completed on stop", () => {
 	const events: Array<{ event: string; payload: any }> = [];

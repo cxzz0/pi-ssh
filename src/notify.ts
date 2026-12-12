@@ -1,5 +1,5 @@
 // ---------------------------------------------------------------------------
-// Agent-facing notification sink (re-engages the agent via a follow-up turn)
+// Agent-facing notification sink (steer between tool batches or wake an idle agent)
 // ---------------------------------------------------------------------------
 
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
@@ -20,8 +20,9 @@ export function emitBgLifecycle(pi: ExtensionAPI, id: string, status: BgLifecycl
 
 /** Push a message that re-engages the agent (completion / log-watch / sync alerts). */
 export function sendProcessMessage(pi: ExtensionAPI, content: string, details: Record<string, unknown>): void {
+	const deliveryMode = "steer";
 	pi.sendMessage(
-		{ customType: "ssh-process", content, display: true, details },
-		{ triggerTurn: true, deliverAs: "followUp" },
+		{ customType: "ssh-process", content, display: true, details: { ...details, queuedAt: Date.now(), deliveryMode } },
+		{ triggerTurn: true, deliverAs: deliveryMode },
 	);
 }
